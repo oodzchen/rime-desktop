@@ -1,33 +1,31 @@
 # 裘钟 · Rime Desktop
 
-A lightweight, cross-platform visual configuration manager for the **Rime** input method engine (Fcitx5-Rime, IBus-Rime, Squirrel, Weasel), built with **Rust** and **Slint**.
+一款轻量、跨平台的 Rime 输入法桌面配置工具，支持 Linux（Fcitx5、IBus）、macOS（鼠须管）与 Windows（小狼毫）。
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full technical architecture and roadmap.
+## 主要功能
 
-## MVP Features
+- **通用设置**：自动识别系统中的 Rime 配置目录，支持自由切换默认输入方案、调整每页候选词数量，并设置中英文、中英文标点、简繁、表情符号、全半角及单字等默认状态。
+- **快捷键**：自由调整大小写锁、Shift、Ctrl 等中英文切换行为，按需增删翻页、选词与状态切换快捷键，支持直接按键录入。
+- **方案库**：内置常用输入方案与词库目录，支持一键安装、检查更新与卸载，兼容自定义配方地址，并提供镜像与代理设置。
+- **高级配置**：按当前方案列出全部可编辑配置文件与选项，以直观的中文表单展示；支持直接调用系统默认编辑器打开原文件查看和修改。
+- **安心保存与部署**：所有改动均写入独立的自定义补丁文件并自动保留历史备份，点击「保存并部署」即可立即生效。
 
-- **Cross-Platform Profile Detection**: Automatically detects local Rime user & shared data directories across Linux (Fcitx5 / IBus), macOS (Squirrel), and Windows (Weasel), with support for custom directories.
-- **Schema Manager**: Scans installed `*.schema.yaml` files across user and shared directories, displays localized names and origins (`User` / `Shared`), and supports enabling/disabling and priority reordering.
-- **General & ASCII Composer**: Configures `menu/page_size`, `switcher/hotkeys`, `switcher/fold_options`, `good_old_caps_lock`, and modifier key behaviors (`Caps_Lock`, `Shift_L`, `Shift_R`, `Control_L`, `Control_R`).
-- **Key Binder (`key_binder/bindings/+`)**: Manages additional key bindings with one-click presets (e.g., `-`/`=` paging, `,`/`.` paging, `Ctrl+n`/`p`, `Ctrl+f`/`b`) and custom rule editing without overwriting upstream `default.yaml` bindings.
-- **Safe YAML Patching & One-Click Deploy**:
-  - Preserves unmanaged keys inside `default.custom.yaml`.
-  - Shows live generated YAML and a unified diff before saving.
-  - Automatically backs up the existing `default.custom.yaml` under `.rime-desktop-backups/`.
-  - Triggers immediate deployment (e.g., Fcitx5 D-Bus `fcitx://config/addon/rime/deploy`).
+## 从源码运行
 
-## Building & Running
+确认已安装 Rust 工具链后，在项目根目录执行：
 
 ```bash
 cargo run --release
 ```
 
-To build with the optional Skia renderer (recommended for standalone cross-platform binaries with native CJK font fallback):
+如需构建可分发程序：
 
 ```bash
-cargo build --release --features skia
+cargo build --release
 ```
 
-## License
+更多架构设计可参考 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 
-Licensed under the **BSD 3-Clause License** ([LICENSE](LICENSE)), consistent with [Rime (librime)](https://github.com/rime/librime).
+## 开源协议
+
+本项目基于 [BSD 3-Clause 协议](LICENSE) 开源。
