@@ -283,8 +283,13 @@ pub fn query_active_schema_runtime(profile: &RimeProfile) -> Option<String> {
     fcitx5_get_current_schema()
 }
 
-/// Switches the running frontend's active schema after deploy completes.
-pub fn select_active_schema_after_deploy(profile: &RimeProfile, schema_id: &str) {
+/// Switches the running frontend's active schema (reapplying freshly deployed switch defaults)
+/// and optional initial ASCII mode after deploy completes.
+pub fn apply_schema_after_deploy(
+    profile: &RimeProfile,
+    schema_id: &str,
+    ascii_mode_override: Option<bool>,
+) {
     if profile.frontend != FrontendKind::Fcitx5 || schema_id.is_empty() {
         return;
     }
@@ -295,6 +300,9 @@ pub fn select_active_schema_after_deploy(profile: &RimeProfile, schema_id: &str)
             if fcitx5_list_has_schema(&schema) {
                 fcitx5_set_schema(&schema);
                 if fcitx5_get_current_schema().as_deref() == Some(schema.as_str()) {
+                    if let Some(ascii) = ascii_mode_override {
+                        fcitx5_set_ascii_mode(ascii);
+                    }
                     return;
                 }
             }
@@ -379,6 +387,39 @@ fn fcitx5_set_schema(schema: &str) {
                 "--method",
                 "org.fcitx.Fcitx.Rime1.SetSchema",
                 schema,
+            ])
+            .output();
+    }
+}
+
+fn fcitx5_set_ascii_mode(ascii: bool) {
+    let val_str = if ascii { "true" } else { "false" };
+    let ok = Command::new("busctl")
+        .args([
+            "--user",
+            "call",
+            "org.fcitx.Fcitx5",
+            "/rime",
+            "org.fcitx.Fcitx.Rime1",
+            "SetAsciiMode",
+            "b",
+            val_str,
+        ])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !ok {
+        let _ = Command::new("gdbus")
+            .args([
+                "call",
+                "--session",
+                "--dest",
+                "org.fcitx.Fcitx5",
+                "--object-path",
+                "/rime",
+                "--method",
+                "org.fcitx.Fcitx.Rime1.SetAsciiMode",
+                val_str,
             ])
             .output();
     }

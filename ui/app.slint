@@ -215,8 +215,7 @@ export component MainWindow inherits Window {
     in-out property <string> dir-input: "";
     in property <string> setup-error: "";
 
-    // Dirty flag & test input box
-    in property <bool> has-unsaved-changes: false;
+    // Test input box
     in-out property <string> test-input-text: "";
 
     // 通用 -> 方案
@@ -227,6 +226,20 @@ export component MainWindow inherits Window {
     in-out property <bool> capturing-switcher-hotkey: false;
     in-out property <bool> opt-digit-separator-ascii: true;
     in-out property <bool> opt-spelling-hints: true;
+
+    // 通用 -> 方案默认开关状态（保存并部署后生效）
+    in property <bool> has-sw-ascii-mode: false;
+    in-out property <bool> opt-sw-ascii-mode: false;
+    in property <bool> has-sw-ascii-punct: false;
+    in-out property <bool> opt-sw-ascii-punct: false;
+    in property <bool> has-sw-traditional: false;
+    in-out property <bool> opt-sw-traditional: false;
+    in property <bool> has-sw-emoji: false;
+    in-out property <bool> opt-sw-emoji: true;
+    in property <bool> has-sw-full-shape: false;
+    in-out property <bool> opt-sw-full-shape: false;
+    in property <bool> has-sw-single-char: false;
+    in-out property <bool> opt-sw-single-char: false;
 
     // 通用 -> 修饰键
     in-out property <bool> good-old-caps-lock: true;
@@ -298,7 +311,6 @@ export component MainWindow inherits Window {
     callback browse-directory-clicked();
     callback apply-directory-clicked();
     callback reload-clicked();
-    callback save-clicked();
     callback save-and-deploy-clicked();
 
     callback active-schema-changed(int);
@@ -306,6 +318,12 @@ export component MainWindow inherits Window {
     callback switcher-hotkey-captured(string, bool, bool, bool, bool);
     callback opt-digit-separator-ascii-changed(bool);
     callback opt-spelling-hints-changed(bool);
+    callback opt-sw-ascii-mode-changed(bool);
+    callback opt-sw-ascii-punct-changed(bool);
+    callback opt-sw-traditional-changed(bool);
+    callback opt-sw-emoji-changed(bool);
+    callback opt-sw-full-shape-changed(bool);
+    callback opt-sw-single-char-changed(bool);
 
     callback good-old-caps-toggled(bool);
     callback caps-lock-changed(int);
@@ -682,6 +700,113 @@ export component MainWindow inherits Window {
                                         label-b: "关闭";
                                         selected-b: !root.opt-spelling-hints;
                                         changed(off) => { root.opt-spelling-hints-changed(!off); }
+                                    }
+                                }
+
+                                if root.has-sw-ascii-mode || root.has-sw-ascii-punct || root.has-sw-traditional || root.has-sw-emoji || root.has-sw-full-shape || root.has-sw-single-char : Rectangle {
+                                    height: 1px;
+                                    background: root.subtle-border;
+                                }
+
+                                if root.has-sw-ascii-mode || root.has-sw-ascii-punct || root.has-sw-traditional || root.has-sw-emoji || root.has-sw-full-shape || root.has-sw-single-char : Text {
+                                    text: "默认开关状态（随当前方案支持项显示，保存并部署后生效）：";
+                                    font-size: 12px;
+                                    opacity: 0.72;
+                                }
+
+                                if root.has-sw-ascii-mode : HorizontalLayout {
+                                    height: root.control-height;
+                                    spacing: 12px;
+                                    Text {
+                                        text: "中英文模式：";
+                                        width: 220px;
+                                        vertical-alignment: center;
+                                    }
+                                    BinaryRadio {
+                                        label-a: "中文";
+                                        label-b: "英文";
+                                        selected-b: root.opt-sw-ascii-mode;
+                                        changed(v) => { root.opt-sw-ascii-mode-changed(v); }
+                                    }
+                                }
+
+                                if root.has-sw-ascii-punct : HorizontalLayout {
+                                    height: root.control-height;
+                                    spacing: 12px;
+                                    Text {
+                                        text: "中英文标点：";
+                                        width: 220px;
+                                        vertical-alignment: center;
+                                    }
+                                    BinaryRadio {
+                                        label-a: "中文标点";
+                                        label-b: "英文标点";
+                                        selected-b: root.opt-sw-ascii-punct;
+                                        changed(v) => { root.opt-sw-ascii-punct-changed(v); }
+                                    }
+                                }
+
+                                if root.has-sw-traditional : HorizontalLayout {
+                                    height: root.control-height;
+                                    spacing: 12px;
+                                    Text {
+                                        text: "繁简体：";
+                                        width: 220px;
+                                        vertical-alignment: center;
+                                    }
+                                    BinaryRadio {
+                                        label-a: "简体";
+                                        label-b: "繁体";
+                                        selected-b: root.opt-sw-traditional;
+                                        changed(v) => { root.opt-sw-traditional-changed(v); }
+                                    }
+                                }
+
+                                if root.has-sw-emoji : HorizontalLayout {
+                                    height: root.control-height;
+                                    spacing: 12px;
+                                    Text {
+                                        text: "表情符号：";
+                                        width: 220px;
+                                        vertical-alignment: center;
+                                    }
+                                    BinaryRadio {
+                                        label-a: "开启";
+                                        label-b: "关闭";
+                                        selected-b: !root.opt-sw-emoji;
+                                        changed(off) => { root.opt-sw-emoji-changed(!off); }
+                                    }
+                                }
+
+                                if root.has-sw-full-shape : HorizontalLayout {
+                                    height: root.control-height;
+                                    spacing: 12px;
+                                    Text {
+                                        text: "半角全角：";
+                                        width: 220px;
+                                        vertical-alignment: center;
+                                    }
+                                    BinaryRadio {
+                                        label-a: "半角";
+                                        label-b: "全角";
+                                        selected-b: root.opt-sw-full-shape;
+                                        changed(v) => { root.opt-sw-full-shape-changed(v); }
+                                    }
+                                }
+
+                                if root.has-sw-single-char : HorizontalLayout {
+                                    height: root.control-height;
+                                    spacing: 12px;
+                                    Text {
+                                        text: "单字模式：";
+                                        width: 220px;
+                                        vertical-alignment: center;
+                                    }
+                                    BinaryRadio {
+                                        label-a: "正常";
+                                        label-b: "单字";
+                                        selected-b: root.opt-sw-single-char;
+                                        changed(v) => { root.opt-sw-single-char-changed(v); }
                                     }
                                 }
                             }
@@ -1197,16 +1322,6 @@ export component MainWindow inherits Window {
                         height: root.control-height;
                         text: "重新加载";
                         clicked => { root.reload-clicked(); }
-                    }
-                }
-
-                VerticalLayout {
-                    alignment: center;
-                    Button {
-                        height: root.control-height;
-                        text: "保存";
-                        enabled: root.has-unsaved-changes;
-                        clicked => { root.save-clicked(); }
                     }
                 }
 

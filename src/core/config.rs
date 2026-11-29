@@ -1,4 +1,5 @@
 use serde_yaml_ng::{Mapping, Value};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -101,6 +102,100 @@ impl KeyBindingRule {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchemaSwitchBinding {
+    /// Index in `<schema>.schema.yaml` `switches:` list (used for `switches/@{index}/reset`).
+    pub index: usize,
+    /// Single `name:` or mutually-exclusive `options: [...]` names.
+    pub option_names: Vec<String>,
+    /// True for `options: [...]` radio groups (e.g. `[zh_hant, zh_hans, ...]` or `[s2s, s2t, ...]`).
+    pub is_group: bool,
+    /// Reset index/value representing UI `false` (中文 / 中文标点 / 简体 / 表情关 / 半角 / 正常).
+    pub off_reset: i32,
+    /// Reset index/value representing UI `true` (英文 / 英文标点 / 繁体 / 表情开 / 全角 / 单字).
+    pub on_reset: i32,
+}
+
+impl SchemaSwitchBinding {
+    pub fn reset_value_for(&self, ui_enabled: bool) -> i32 {
+        if ui_enabled {
+            self.on_reset
+        } else {
+            self.off_reset
+        }
+    }
+
+    pub fn ui_enabled_from_reset(&self, reset: i32) -> bool {
+        if reset == self.off_reset {
+            false
+        } else if reset == self.on_reset {
+            true
+        } else {
+            // Other variant indices in a traditional/simplified group (e.g. zh_hant_hk, s2tw) are Traditional.
+            true
+        }
+    }
+
+    pub fn user_yaml_updates(&self, ui_enabled: bool) -> Vec<(String, bool)> {
+        let target_idx = self.reset_value_for(ui_enabled) as usize;
+        if self.is_group {
+            self.option_names
+                .iter()
+                .enumerate()
+                .map(|(i, name)| (name.clone(), i == target_idx))
+                .collect()
+        } else if let Some(name) = self.option_names.first() {
+            vec![(name.clone(), target_idx != 0)]
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SwitchSetting {
+    pub supported: bool,
+    pub enabled: bool,
+    pub binding: Option<SchemaSwitchBinding>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SchemaSwitchesState {
+    /// false = 中文, true = 英文
+    pub ascii_mode: SwitchSetting,
+    /// false = 中文标点, true = 英文标点
+    pub ascii_punct: SwitchSetting,
+    /// false = 简体, true = 繁体 (normalized across schemas)
+    pub traditional: SwitchSetting,
+    /// true = 开启, false = 关闭
+    pub emoji: SwitchSetting,
+    /// false = 半角, true = 全角
+    pub full_shape: SwitchSetting,
+    /// false = 正常, true = 单字
+    pub single_char: SwitchSetting,
+}
+
+impl SchemaSwitchesState {
+    pub fn diff_modified(&self, initial: &Self) -> Vec<(SchemaSwitchBinding, bool)> {
+        let mut out = Vec::new();
+        for (cur, prev) in [
+            (&self.ascii_mode, &initial.ascii_mode),
+            (&self.ascii_punct, &initial.ascii_punct),
+            (&self.traditional, &initial.traditional),
+            (&self.emoji, &initial.emoji),
+            (&self.full_shape, &initial.full_shape),
+            (&self.single_char, &initial.single_char),
+        ] {
+            if cur.supported && cur.enabled != prev.enabled {
+                if let Some(binding) = &cur.binding {
+                    out.push((binding.clone(), cur.enabled));
+                }
+            }
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RimeConfigState {
     pub active_schema: String,
     pub schema_list: Vec<String>,
@@ -111,6 +206,7 @@ pub struct RimeConfigState {
     pub digit_separator_ascii: bool,
     /// true = 候选词显示全拼提示 (translator/spelling_hints > 0), false = 关闭
     pub show_spelling_hints: bool,
+    pub switches: SchemaSwitchesState,
     pub good_old_caps_lock: bool,
     pub caps_lock: String,
     pub shift_l: String,
@@ -130,6 +226,7 @@ impl Default for RimeConfigState {
             switcher_hotkeys: vec!["F4".to_string()],
             digit_separator_ascii: true,
             show_spelling_hints: true,
+            switches: SchemaSwitchesState::default(),
             good_old_caps_lock: true,
             caps_lock: "clear".to_string(),
             shift_l: "commit_code".to_string(),
@@ -185,6 +282,7 @@ pub fn load_effective_config(user_dir: &Path, shared_dirs: &[PathBuf]) -> RimeCo
     if !state.active_schema.is_empty() {
         state.show_spelling_hints =
             load_spelling_hints(user_dir, shared_dirs, &state.active_schema);
+        state.switches = load_schema_switches(user_dir, shared_dirs, &state.active_schema);
     }
 
     state.page_size = state.page_size.clamp(1, 10);
@@ -237,6 +335,347 @@ pub fn load_spelling_hints(user_dir: &Path, shared_dirs: &[PathBuf], schema_id: 
     }
 
     show_hints
+}
+
+#[derive(Clone, Copy)]
+enum SwitchSlot {
+    AsciiMode,
+    AsciiPunct,
+    Traditional,
+    Emoji,
+    FullShape,
+    SingleChar,
+}
+
+fn read_schema_raw(user_dir: &Path, shared_dirs: &[PathBuf], schema_id: &str) -> Option<String> {
+    let fname = format!("{schema_id}.schema.yaml");
+    let user_p = user_dir.join(&fname);
+    if let Ok(raw) = fs::read_to_string(&user_p) {
+        return Some(raw);
+    }
+    for shared in shared_dirs {
+        let p = shared.join(&fname);
+        if let Ok(raw) = fs::read_to_string(&p) {
+            return Some(raw);
+        }
+    }
+    None
+}
+
+fn extract_switches_sequence(raw: &str) -> Option<Vec<Value>> {
+    if let Ok(doc) = serde_yaml_ng::from_str::<Value>(raw) {
+        if let Some(seq) = doc.get("switches").and_then(Value::as_sequence) {
+            return Some(seq.clone());
+        }
+    }
+
+    // Fallback: isolate the top-level `switches:` block if unrelated sections fail to parse.
+    let mut block = String::new();
+    let mut in_switches = false;
+    for line in raw.lines() {
+        if !in_switches {
+            if line.trim_end() == "switches:" {
+                in_switches = true;
+                block.push_str(line);
+                block.push('\n');
+            }
+        } else {
+            let trimmed = line.trim();
+            if !trimmed.is_empty()
+                && !trimmed.starts_with('#')
+                && !line.starts_with(' ')
+                && !line.starts_with('\t')
+                && !trimmed.starts_with('-')
+            {
+                break;
+            }
+            block.push_str(line);
+            block.push('\n');
+        }
+    }
+    if !in_switches {
+        return None;
+    }
+    let doc: Value = serde_yaml_ng::from_str(&block).ok()?;
+    doc.get("switches").and_then(Value::as_sequence).cloned()
+}
+
+fn read_user_yaml_options(user_dir: &Path) -> HashMap<String, bool> {
+    let mut map = HashMap::new();
+    let Ok(raw) = fs::read_to_string(user_dir.join("user.yaml")) else {
+        return map;
+    };
+    let Ok(doc) = serde_yaml_ng::from_str::<Value>(&raw) else {
+        return map;
+    };
+    if let Some(opts) = doc
+        .get("var")
+        .and_then(|v| v.get("option"))
+        .and_then(Value::as_mapping)
+    {
+        for (k, v) in opts {
+            if let (Some(name), Some(val)) = (k.as_str(), v.as_bool()) {
+                map.insert(name.to_string(), val);
+            }
+        }
+    }
+    map
+}
+
+fn classify_switch_item(idx: usize, item: &Mapping) -> Option<(SwitchSlot, SchemaSwitchBinding)> {
+    if let Some(name) = item.get(Value::String("name".into())).and_then(Value::as_str) {
+        let name = name.trim();
+        let (slot, off_reset, on_reset) = match name {
+            "ascii_mode" => (SwitchSlot::AsciiMode, 0, 1),
+            "ascii_punct" => (SwitchSlot::AsciiPunct, 0, 1),
+            "traditionalization" => (SwitchSlot::Traditional, 0, 1),
+            "simplification" | "zh_simp" | "transcription" => (SwitchSlot::Traditional, 1, 0),
+            "emoji" | "emoji_suggestion" => (SwitchSlot::Emoji, 0, 1),
+            "full_shape" => (SwitchSlot::FullShape, 0, 1),
+            "search_single_char" | "char_priority" => (SwitchSlot::SingleChar, 0, 1),
+            _ => return None,
+        };
+        return Some((
+            slot,
+            SchemaSwitchBinding {
+                index: idx,
+                option_names: vec![name.to_string()],
+                is_group: false,
+                off_reset,
+                on_reset,
+            },
+        ));
+    }
+
+    if let Some(opts_seq) = item
+        .get(Value::String("options".into()))
+        .and_then(Value::as_sequence)
+    {
+        let names: Vec<String> = opts_seq
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|s| s.trim().to_string())
+            .collect();
+        let simp_idx = names
+            .iter()
+            .position(|n| matches!(n.as_str(), "s2s" | "zh_simp" | "zh_hans" | "simp"));
+        let trad_idx = names
+            .iter()
+            .position(|n| matches!(n.as_str(), "s2t" | "zh_trad" | "zh_hant" | "trad"));
+        if let (Some(si), Some(ti)) = (simp_idx, trad_idx) {
+            return Some((
+                SwitchSlot::Traditional,
+                SchemaSwitchBinding {
+                    index: idx,
+                    option_names: names,
+                    is_group: true,
+                    off_reset: si as i32,
+                    on_reset: ti as i32,
+                },
+            ));
+        }
+    }
+
+    None
+}
+
+fn extract_included_schema_id(raw: &str) -> Option<String> {
+    let doc = serde_yaml_ng::from_str::<Value>(raw).ok();
+    let inc = doc
+        .as_ref()
+        .and_then(|d| d.get("__include"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .or_else(|| {
+            raw.lines().find_map(|line| {
+                line.trim()
+                    .strip_prefix("__include:")
+                    .map(|s| s.trim().trim_matches(|c| c == '"' || c == '\''))
+            })
+        })?;
+    let file_part = inc.split(':').next()?.trim();
+    let id = file_part
+        .trim_end_matches(".schema.yaml")
+        .trim_end_matches(".schema")
+        .trim();
+    if id.is_empty() {
+        None
+    } else {
+        Some(id.to_string())
+    }
+}
+
+fn collect_inline_resets_from_map(map: &Mapping, out: &mut HashMap<usize, i32>) {
+    for (k, v) in map {
+        let Some(key_str) = k.as_str() else {
+            continue;
+        };
+        if let Some(rest) = key_str.strip_prefix("switches/@") {
+            if let Some(idx_str) = rest.strip_suffix("/reset") {
+                if let (Ok(idx), Some(n)) = (idx_str.parse::<usize>(), v.as_i64()) {
+                    out.insert(idx, n as i32);
+                }
+            }
+        }
+    }
+}
+
+fn extract_inline_switch_resets(raw: &str) -> HashMap<usize, i32> {
+    let mut out = HashMap::new();
+    let Ok(doc) = serde_yaml_ng::from_str::<Value>(raw) else {
+        return out;
+    };
+    let Some(patch_val) = doc.get("__patch") else {
+        return out;
+    };
+    match patch_val {
+        Value::Mapping(m) => collect_inline_resets_from_map(m, &mut out),
+        Value::Sequence(seq) => {
+            for item in seq {
+                if let Some(m) = item.as_mapping() {
+                    collect_inline_resets_from_map(m, &mut out);
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn read_built_switches_sequence(
+    user_dir: &Path,
+    shared_dirs: &[PathBuf],
+    schema_id: &str,
+) -> Option<Vec<Value>> {
+    let fname = format!("{schema_id}.schema.yaml");
+    let user_built = user_dir.join("build").join(&fname);
+    if let Ok(raw) = fs::read_to_string(user_built) {
+        if let Some(seq) = extract_switches_sequence(&raw) {
+            return Some(seq);
+        }
+    }
+    for shared in shared_dirs {
+        let p = shared.join("build").join(&fname);
+        if let Ok(raw) = fs::read_to_string(p) {
+            if let Some(seq) = extract_switches_sequence(&raw) {
+                return Some(seq);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_schema_switches_tree(
+    user_dir: &Path,
+    shared_dirs: &[PathBuf],
+    schema_id: &str,
+    depth: usize,
+) -> Option<(Vec<Value>, HashMap<usize, i32>)> {
+    if depth > 4 {
+        return None;
+    }
+    if let Some(raw) = read_schema_raw(user_dir, shared_dirs, schema_id) {
+        let inline_resets = extract_inline_switch_resets(&raw);
+        if let Some(seq) = extract_switches_sequence(&raw) {
+            return Some((seq, inline_resets));
+        }
+        if let Some(parent_id) = extract_included_schema_id(&raw) {
+            if parent_id != schema_id {
+                if let Some((parent_seq, mut parent_resets)) =
+                    resolve_schema_switches_tree(user_dir, shared_dirs, &parent_id, depth + 1)
+                {
+                    parent_resets.extend(inline_resets);
+                    return Some((parent_seq, parent_resets));
+                }
+            }
+        }
+    }
+
+    read_built_switches_sequence(user_dir, shared_dirs, schema_id)
+        .map(|seq| (seq, HashMap::new()))
+}
+
+/// Loads default switch states for `schema_id` following `librime` precedence:
+/// `<schema>.custom.yaml` (`switches/@N/reset`) -> child `__patch` -> `<schema>.schema.yaml` (`reset`) -> `user.yaml` (`var/option`) -> `0`.
+pub fn load_schema_switches(
+    user_dir: &Path,
+    shared_dirs: &[PathBuf],
+    schema_id: &str,
+) -> SchemaSwitchesState {
+    let mut state = SchemaSwitchesState::default();
+    let Some((switches_seq, inline_resets)) =
+        resolve_schema_switches_tree(user_dir, shared_dirs, schema_id, 0)
+    else {
+        return state;
+    };
+
+    let custom_patch: Option<Mapping> =
+        fs::read_to_string(user_dir.join(format!("{schema_id}.custom.yaml")))
+            .ok()
+            .and_then(|s| serde_yaml_ng::from_str::<Value>(&s).ok())
+            .and_then(|doc| doc.get("patch").and_then(Value::as_mapping).cloned());
+    let user_options = read_user_yaml_options(user_dir);
+
+    for (idx, val) in switches_seq.iter().enumerate() {
+        let Some(item_map) = val.as_mapping() else {
+            continue;
+        };
+        let Some((slot, binding)) = classify_switch_item(idx, item_map) else {
+            continue;
+        };
+
+        let target = match slot {
+            SwitchSlot::AsciiMode => &mut state.ascii_mode,
+            SwitchSlot::AsciiPunct => &mut state.ascii_punct,
+            SwitchSlot::Traditional => &mut state.traditional,
+            SwitchSlot::Emoji => &mut state.emoji,
+            SwitchSlot::FullShape => &mut state.full_shape,
+            SwitchSlot::SingleChar => &mut state.single_char,
+        };
+        if target.supported {
+            continue;
+        }
+
+        let idx_seg = format!("@{idx}");
+        let custom_reset = custom_patch
+            .as_ref()
+            .and_then(|p| lookup_patch_path(p, &["switches", &idx_seg, "reset"]))
+            .and_then(Value::as_i64)
+            .map(|n| n as i32);
+
+        let inline_reset = inline_resets.get(&idx).copied();
+
+        let schema_reset = item_map
+            .get(Value::String("reset".into()))
+            .and_then(Value::as_i64)
+            .map(|n| n as i32);
+
+        let user_opt_reset = if binding.is_group {
+            binding
+                .option_names
+                .iter()
+                .position(|name| user_options.get(name).copied() == Some(true))
+                .map(|pos| pos as i32)
+        } else {
+            binding
+                .option_names
+                .first()
+                .and_then(|name| user_options.get(name).copied())
+                .map(|b| if b { 1 } else { 0 })
+        };
+
+        let effective_reset = custom_reset
+            .or(inline_reset)
+            .or(schema_reset)
+            .or(user_opt_reset)
+            .unwrap_or(0);
+
+        target.supported = true;
+        target.enabled = binding.ui_enabled_from_reset(effective_reset);
+        target.binding = Some(binding);
+    }
+
+    state
 }
 
 fn read_schema_yaml(user_dir: &Path, shared_dirs: &[PathBuf], schema_id: &str) -> Option<Value> {
@@ -486,4 +925,189 @@ fn parse_key_bindings(val: &Value) -> Option<Vec<KeyBindingRule>> {
         });
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loads_switches_across_rime_ice_luna_and_wanxiang_with_precedence() {
+        let tmp = std::env::temp_dir().join("rime_desktop_switches_test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // 1. rime_ice style schema + user.yaml + custom.yaml override
+        fs::write(
+            tmp.join("rime_ice.schema.yaml"),
+            r#"
+schema:
+  schema_id: rime_ice
+switches:
+  - name: ascii_mode
+    states: [ 中, Ａ ]
+  - name: ascii_punct
+    states: [ ¥, $ ]
+  - name: traditionalization
+    states: [ 简, 繁 ]
+  - name: emoji
+    states: [ 💀, 😄 ]
+    reset: 1
+  - name: full_shape
+    states: [ 半角, 全角 ]
+  - name: search_single_char
+    states: [ 正常, 单字 ]
+"#,
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("user.yaml"),
+            r#"
+var:
+  option:
+    ascii_punct: true
+    traditionalization: true
+"#,
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("rime_ice.custom.yaml"),
+            r#"
+patch:
+  switches/@2/reset: 0
+  switches/@5/reset: 1
+"#,
+        )
+        .unwrap();
+
+        let sw = load_schema_switches(&tmp, &[], "rime_ice");
+        assert!(sw.ascii_mode.supported && !sw.ascii_mode.enabled);
+        assert!(sw.ascii_punct.supported && sw.ascii_punct.enabled); // from user.yaml
+        assert!(sw.traditional.supported && !sw.traditional.enabled); // custom reset:0 overrides user.yaml
+        assert!(sw.emoji.supported && sw.emoji.enabled); // schema reset:1
+        assert!(sw.full_shape.supported && !sw.full_shape.enabled); // default 0
+        assert!(sw.single_char.supported && sw.single_char.enabled); // custom reset:1
+
+        // 2. luna_pinyin style: `simplification` has inverted polarity (reset:1 => Simplified => ui_enabled=false)
+        fs::write(
+            tmp.join("luna_pinyin_simp.schema.yaml"),
+            r#"
+schema:
+  schema_id: luna_pinyin_simp
+switches:
+  - name: ascii_mode
+    reset: 0
+  - name: full_shape
+  - name: zh_simp
+    reset: 1
+  - name: ascii_punct
+"#,
+        )
+        .unwrap();
+        let luna_sw = load_schema_switches(&tmp, &[], "luna_pinyin_simp");
+        assert!(luna_sw.traditional.supported);
+        assert!(!luna_sw.traditional.enabled); // zh_simp reset:1 => 简体
+        assert!(!luna_sw.emoji.supported);
+        assert!(!luna_sw.single_char.supported);
+        let luna_binding = luna_sw.traditional.binding.as_ref().unwrap();
+        assert_eq!(luna_binding.reset_value_for(true), 0); // 选繁体 => zh_simp reset:0
+        assert_eq!(luna_binding.reset_value_for(false), 1); // 选简体 => zh_simp reset:1
+
+        // 3. wanxiang style: `options: [s2s, s2t, s2hk, s2tw]` & `char_priority`
+        fs::write(
+            tmp.join("wanxiang.schema.yaml"),
+            r#"
+schema:
+  schema_id: wanxiang
+switches:
+  - name: ascii_mode
+  - options: [s2s, s2t, s2hk, s2tw]
+    reset: 1
+  - name: char_priority
+    reset: 1
+"#,
+        )
+        .unwrap();
+        let wx_sw = load_schema_switches(&tmp, &[], "wanxiang");
+        assert!(wx_sw.traditional.supported && wx_sw.traditional.enabled); // reset:1 => s2t => 繁体
+        assert!(wx_sw.single_char.supported && wx_sw.single_char.enabled);
+        let wx_binding = wx_sw.traditional.binding.as_ref().unwrap();
+        assert_eq!(
+            wx_binding.user_yaml_updates(false),
+            vec![
+                ("s2s".to_string(), true),
+                ("s2t".to_string(), false),
+                ("s2hk".to_string(), false),
+                ("s2tw".to_string(), false),
+            ]
+        );
+
+        // 4. Modern luna_pinyin v0.31 (`options: [zh_hant, zh_hans, zh_hant_hk, zh_hant_tw]`) + `__include` child (`luna_pinyin_simp`)
+        fs::write(
+            tmp.join("luna_pinyin.schema.yaml"),
+            r#"
+schema:
+  schema_id: luna_pinyin
+switches:
+  - name: ascii_mode
+    reset: 0
+  - name: full_shape
+  - options:
+      - zh_hant
+      - zh_hans
+      - zh_hant_hk
+      - zh_hant_tw
+  - name: ascii_punct
+"#,
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("luna_pinyin_simp.schema.yaml"),
+            r#"
+__include: luna_pinyin.schema:/
+__patch:
+  - switches/@2/reset: 1
+schema:
+  schema_id: luna_pinyin_simp
+"#,
+        )
+        .unwrap();
+
+        let modern_luna = load_schema_switches(&tmp, &[], "luna_pinyin");
+        assert!(modern_luna.traditional.supported);
+        assert!(modern_luna.traditional.enabled); // index 0 = zh_hant => 繁体
+        let modern_binding = modern_luna.traditional.binding.as_ref().unwrap();
+        assert_eq!(modern_binding.reset_value_for(false), 1); // 简体 => zh_hans (index 1)
+        assert_eq!(modern_binding.reset_value_for(true), 0); // 繁体 => zh_hant (index 0)
+        assert_eq!(
+            modern_binding.user_yaml_updates(false),
+            vec![
+                ("zh_hant".to_string(), false),
+                ("zh_hans".to_string(), true),
+                ("zh_hant_hk".to_string(), false),
+                ("zh_hant_tw".to_string(), false),
+            ]
+        );
+
+        let inherited_simp = load_schema_switches(&tmp, &[], "luna_pinyin_simp");
+        assert!(inherited_simp.ascii_mode.supported);
+        assert!(inherited_simp.full_shape.supported);
+        assert!(inherited_simp.ascii_punct.supported);
+        assert!(inherited_simp.traditional.supported && !inherited_simp.traditional.enabled); // __patch reset:1 => 简体
+
+        // 5. t9 inheriting rime_ice via `__include: rime_ice.schema.yaml:/`
+        fs::write(
+            tmp.join("t9.schema.yaml"),
+            r#"
+__include: rime_ice.schema.yaml:/
+schema:
+  schema_id: t9
+"#,
+        )
+        .unwrap();
+        let t9_sw = load_schema_switches(&tmp, &[], "t9");
+        assert!(t9_sw.emoji.supported && t9_sw.single_char.supported);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

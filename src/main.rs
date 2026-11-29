@@ -2,9 +2,9 @@ mod core;
 mod platform;
 
 use crate::core::config::{
-    load_effective_config, load_spelling_hints, target_label_zh, targets_for_action_kind,
-    KeyBindingRule, RimeConfigState, ASCII_SWITCH_ACTIONS, CAPS_LOCK_ACTIONS,
-    KEY_BINDER_ACTION_KINDS, KEY_BINDER_WHEN,
+    load_effective_config, load_schema_switches, load_spelling_hints, target_label_zh,
+    targets_for_action_kind, KeyBindingRule, RimeConfigState, SchemaSwitchesState,
+    ASCII_SWITCH_ACTIONS, CAPS_LOCK_ACTIONS, KEY_BINDER_ACTION_KINDS, KEY_BINDER_WHEN,
 };
 use crate::core::packages::fetcher::{CancelToken, PackageError, ProgressPhase};
 use crate::core::packages::manifest::{load_manifest, InstalledPackage};
@@ -14,14 +14,14 @@ use crate::core::packages::registry::{
 use crate::core::packages::transaction::{InstallOutcome, UninstallOutcome};
 use crate::core::packages::PackageManager;
 use crate::core::patch::{
-    render_custom_yaml, render_schema_spelling_hints_yaml, save_custom_yaml,
-    save_previously_selected_schema, save_yaml_with_backup,
+    render_custom_yaml, render_schema_custom_yaml, save_custom_yaml,
+    save_previously_selected_schema, save_user_yaml_options, save_yaml_with_backup,
 };
 use crate::core::schema::{scan_schemas, schema_file_exists, SchemaEntry};
 use crate::platform::{
-    deploy_profile, detect_cjk_font_family, detect_profiles, expand_user_path,
-    load_saved_app_config, query_active_schema_runtime, resolve_profile_for_dir, save_app_config,
-    select_active_schema_after_deploy, FrontendKind, NetworkSettings, RimeProfile, SavedAppConfig,
+    apply_schema_after_deploy, deploy_profile, detect_cjk_font_family, detect_profiles,
+    expand_user_path, load_saved_app_config, query_active_schema_runtime, resolve_profile_for_dir,
+    save_app_config, FrontendKind, NetworkSettings, RimeProfile, SavedAppConfig,
 };
 use slint::platform::Key;
 use slint::{ModelRc, SharedString, VecModel};
@@ -35,7 +35,8 @@ slint::include_modules!();
 
 struct PersistResult {
     profile: RimeProfile,
-    schema_override: Option<String>,
+    reapply_schema: Option<String>,
+    ascii_mode_override: Option<bool>,
 }
 
 enum PackageWorkerEvent {
@@ -65,6 +66,7 @@ struct AppState {
     config: RimeConfigState,
     initial_active_schema: String,
     initial_spelling_hints: bool,
+    initial_switches: SchemaSwitchesState,
     existing_custom_raw: Option<String>,
     network: NetworkSettings,
     catalog: Vec<CatalogEntry>,
@@ -104,6 +106,7 @@ impl AppState {
             config: RimeConfigState::default(),
             initial_active_schema: String::new(),
             initial_spelling_hints: true,
+            initial_switches: SchemaSwitchesState::default(),
             existing_custom_raw: None,
             network,
             catalog: builtin_catalog(),
@@ -130,6 +133,8 @@ impl AppState {
                 self.config.active_schema = live_schema.clone();
                 self.config.show_spelling_hints =
                     load_spelling_hints(&profile.user_dir, &profile.shared_dirs, &live_schema);
+                self.config.switches =
+                    load_schema_switches(&profile.user_dir, &profile.shared_dirs, &live_schema);
             }
         }
         let custom_path = profile.user_dir.join("default.custom.yaml");
@@ -162,10 +167,16 @@ impl AppState {
                     &profile.shared_dirs,
                     &self.config.active_schema,
                 );
+                self.config.switches = load_schema_switches(
+                    &profile.user_dir,
+                    &profile.shared_dirs,
+                    &self.config.active_schema,
+                );
             }
         }
         self.initial_active_schema = self.config.active_schema.clone();
         self.initial_spelling_hints = self.config.show_spelling_hints;
+        self.initial_switches = self.config.switches.clone();
         self.installed_packages = load_manifest(&profile.user_dir)
             .map(|m| m.packages)
             .unwrap_or_default();
@@ -175,17 +186,6 @@ impl AppState {
 
     fn rendered_yaml(&self) -> String {
         render_custom_yaml(self.existing_custom_raw.as_deref(), &self.config)
-    }
-
-    fn has_unsaved_changes(&self) -> bool {
-        if self.config.active_schema != self.initial_active_schema
-            || self.config.show_spelling_hints != self.initial_spelling_hints
-        {
-            return true;
-        }
-        let old = self.existing_custom_raw.as_deref().unwrap_or("");
-        let new = self.rendered_yaml();
-        old.trim() != new.trim()
     }
 
     fn preset_index_for_active(&self) -> i32 {
@@ -220,6 +220,8 @@ impl AppState {
         let active_schema = self.config.active_schema.clone();
         let schema_changed = active_schema != self.initial_active_schema;
         let hints_changed = self.config.show_spelling_hints != self.initial_spelling_hints;
+        let modified_switches = self.config.switches.diff_modified(&self.initial_switches);
+        let switches_changed = !modified_switches.is_empty();
 
         if self
             .config
@@ -249,15 +251,34 @@ impl AppState {
             self.existing_custom_raw = Some(content);
         }
 
-        if hints_changed && !active_schema.is_empty() {
+        if (hints_changed || switches_changed) && !active_schema.is_empty() {
             let schema_custom_name = format!("{active_schema}.custom.yaml");
             let existing_schema_raw =
                 fs::read_to_string(profile.user_dir.join(&schema_custom_name)).ok();
-            let schema_yaml = render_schema_spelling_hints_yaml(
+            let switch_resets: Vec<(usize, i32)> = modified_switches
+                .iter()
+                .map(|(binding, enabled)| (binding.index, binding.reset_value_for(*enabled)))
+                .collect();
+            let schema_yaml = render_schema_custom_yaml(
                 existing_schema_raw.as_deref(),
-                self.config.show_spelling_hints,
+                if hints_changed {
+                    Some(self.config.show_spelling_hints)
+                } else {
+                    None
+                },
+                &switch_resets,
             );
             save_yaml_with_backup(&profile.user_dir, &schema_custom_name, &schema_yaml)?;
+
+            if switches_changed {
+                let mut user_updates = Vec::new();
+                for (binding, enabled) in &modified_switches {
+                    user_updates.extend(binding.user_yaml_updates(*enabled));
+                }
+                if let Err(e) = save_user_yaml_options(&profile.user_dir, &user_updates) {
+                    eprintln!("{e}");
+                }
+            }
         }
 
         if schema_changed {
@@ -268,15 +289,26 @@ impl AppState {
 
         self.initial_active_schema = active_schema.clone();
         self.initial_spelling_hints = self.config.show_spelling_hints;
+        self.initial_switches = self.config.switches.clone();
         self.config.schema_modified = false;
+
+        let reapply_schema = if (schema_changed || switches_changed) && !active_schema.is_empty() {
+            Some(active_schema)
+        } else {
+            None
+        };
+        let ascii_mode_override = if reapply_schema.is_some()
+            && self.config.switches.ascii_mode.supported
+        {
+            Some(self.config.switches.ascii_mode.enabled)
+        } else {
+            None
+        };
 
         Ok(PersistResult {
             profile,
-            schema_override: if schema_changed {
-                Some(active_schema)
-            } else {
-                None
-            },
+            reapply_schema,
+            ascii_mode_override,
         })
     }
 }
@@ -504,6 +536,7 @@ fn sync_all_widgets(ui: &MainWindow, st: &AppState) {
     ui.set_capturing_switcher_hotkey(false);
     ui.set_opt_digit_separator_ascii(st.config.digit_separator_ascii);
     ui.set_opt_spelling_hints(st.config.show_spelling_hints);
+    sync_schema_switches_ui(ui, &st.config.switches);
 
     ui.set_good_old_caps_lock(st.config.good_old_caps_lock);
     ui.set_caps_lock_index(find_option_index(CAPS_LOCK_ACTIONS, &st.config.caps_lock));
@@ -512,8 +545,23 @@ fn sync_all_widgets(ui: &MainWindow, st: &AppState) {
     ui.set_control_l_index(find_option_index(ASCII_SWITCH_ACTIONS, &st.config.control_l));
     ui.set_control_r_index(find_option_index(ASCII_SWITCH_ACTIONS, &st.config.control_r));
 
-    sync_bindings_and_dirty(ui, st);
+    sync_bindings(ui, st);
     sync_packages_ui(ui, st);
+}
+
+fn sync_schema_switches_ui(ui: &MainWindow, sw: &SchemaSwitchesState) {
+    ui.set_has_sw_ascii_mode(sw.ascii_mode.supported);
+    ui.set_opt_sw_ascii_mode(sw.ascii_mode.enabled);
+    ui.set_has_sw_ascii_punct(sw.ascii_punct.supported);
+    ui.set_opt_sw_ascii_punct(sw.ascii_punct.enabled);
+    ui.set_has_sw_traditional(sw.traditional.supported);
+    ui.set_opt_sw_traditional(sw.traditional.enabled);
+    ui.set_has_sw_emoji(sw.emoji.supported);
+    ui.set_opt_sw_emoji(sw.emoji.enabled);
+    ui.set_has_sw_full_shape(sw.full_shape.supported);
+    ui.set_opt_sw_full_shape(sw.full_shape.enabled);
+    ui.set_has_sw_single_char(sw.single_char.supported);
+    ui.set_opt_sw_single_char(sw.single_char.enabled);
 }
 
 fn mirror_preset_index_for(prefix: &str) -> i32 {
@@ -767,7 +815,7 @@ fn spawn_install_task(
     });
 }
 
-fn sync_bindings_and_dirty(ui: &MainWindow, st: &AppState) {
+fn sync_bindings(ui: &MainWindow, st: &AppState) {
     let binding_rows: Vec<KeyBindingRow> = st
         .config
         .extra_bindings
@@ -779,7 +827,6 @@ fn sync_bindings_and_dirty(ui: &MainWindow, st: &AppState) {
         })
         .collect();
     ui.set_key_bindings(ModelRc::new(VecModel::from(binding_rows)));
-    ui.set_has_unsaved_changes(st.has_unsaved_changes());
 }
 
 fn run_inspect_cli() {
@@ -948,21 +995,6 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
-    // Save only
-    {
-        let ui_weak = ui.as_weak();
-        let state = state.clone();
-        ui.on_save_clicked(move || {
-            let Some(ui) = ui_weak.upgrade() else { return };
-            let mut st = state.borrow_mut();
-            if let Err(e) = st.persist_all() {
-                eprintln!("{e}");
-            } else {
-                sync_bindings_and_dirty(&ui, &st);
-            }
-        });
-    }
-
     // Save & Deploy
     {
         let ui_weak = ui.as_weak();
@@ -972,11 +1004,11 @@ fn main() -> Result<(), slint::PlatformError> {
             let mut st = state.borrow_mut();
             match st.persist_all() {
                 Ok(res) => {
-                    sync_bindings_and_dirty(&ui, &st);
+                    sync_bindings(&ui, &st);
                     if let Err(e) = deploy_profile(&res.profile) {
                         eprintln!("{e}");
-                    } else if let Some(schema_id) = res.schema_override {
-                        select_active_schema_after_deploy(&res.profile, &schema_id);
+                    } else if let Some(schema_id) = res.reapply_schema {
+                        apply_schema_after_deploy(&res.profile, &schema_id, res.ascii_mode_override);
                     }
                 }
                 Err(e) => eprintln!("{e}"),
@@ -999,23 +1031,27 @@ fn main() -> Result<(), slint::PlatformError> {
                         &profile.shared_dirs,
                         &entry.schema_id,
                     );
+                    let switches = load_schema_switches(
+                        &profile.user_dir,
+                        &profile.shared_dirs,
+                        &entry.schema_id,
+                    );
                     st.config.show_spelling_hints = hints;
                     st.initial_spelling_hints = hints;
+                    st.config.switches = switches.clone();
+                    st.initial_switches = switches;
                     ui.set_opt_spelling_hints(hints);
+                    sync_schema_switches_ui(&ui, &st.config.switches);
                 }
-                sync_bindings_and_dirty(&ui, &st);
             }
         });
     }
 
     {
-        let ui_weak = ui.as_weak();
         let state = state.clone();
         ui.on_page_size_changed(move |v| {
-            let Some(ui) = ui_weak.upgrade() else { return };
             let mut st = state.borrow_mut();
             st.config.page_size = v.clamp(1, 10);
-            sync_bindings_and_dirty(&ui, &st);
         });
     }
 
@@ -1029,7 +1065,6 @@ fn main() -> Result<(), slint::PlatformError> {
                 st.config.switcher_hotkeys = vec![rime_key.clone()];
                 ui.set_switcher_hotkey(rime_key.into());
                 ui.set_capturing_switcher_hotkey(false);
-                sync_bindings_and_dirty(&ui, &st);
             }
         });
     }
@@ -1042,7 +1077,6 @@ fn main() -> Result<(), slint::PlatformError> {
             let mut st = state.borrow_mut();
             st.config.digit_separator_ascii = val;
             ui.set_opt_digit_separator_ascii(val);
-            sync_bindings_and_dirty(&ui, &st);
         });
     }
 
@@ -1054,45 +1088,55 @@ fn main() -> Result<(), slint::PlatformError> {
             let mut st = state.borrow_mut();
             st.config.show_spelling_hints = val;
             ui.set_opt_spelling_hints(val);
-            sync_bindings_and_dirty(&ui, &st);
         });
     }
+
+    macro_rules! bind_schema_switch_cb {
+        ($method:ident, $setter:ident, $field:ident) => {{
+            let ui_weak = ui.as_weak();
+            let state = state.clone();
+            ui.$method(move |val| {
+                let Some(ui) = ui_weak.upgrade() else { return };
+                let mut st = state.borrow_mut();
+                st.config.switches.$field.enabled = val;
+                ui.$setter(val);
+            });
+        }};
+    }
+
+    bind_schema_switch_cb!(on_opt_sw_ascii_mode_changed, set_opt_sw_ascii_mode, ascii_mode);
+    bind_schema_switch_cb!(on_opt_sw_ascii_punct_changed, set_opt_sw_ascii_punct, ascii_punct);
+    bind_schema_switch_cb!(on_opt_sw_traditional_changed, set_opt_sw_traditional, traditional);
+    bind_schema_switch_cb!(on_opt_sw_emoji_changed, set_opt_sw_emoji, emoji);
+    bind_schema_switch_cb!(on_opt_sw_full_shape_changed, set_opt_sw_full_shape, full_shape);
+    bind_schema_switch_cb!(on_opt_sw_single_char_changed, set_opt_sw_single_char, single_char);
 
     // 通用 -> 修饰键 callbacks
     {
-        let ui_weak = ui.as_weak();
         let state = state.clone();
         ui.on_good_old_caps_toggled(move |v| {
-            let Some(ui) = ui_weak.upgrade() else { return };
             let mut st = state.borrow_mut();
             st.config.good_old_caps_lock = v;
-            sync_bindings_and_dirty(&ui, &st);
         });
     }
 
     {
-        let ui_weak = ui.as_weak();
         let state = state.clone();
         ui.on_caps_lock_changed(move |idx| {
-            let Some(ui) = ui_weak.upgrade() else { return };
             if let Some(&val) = CAPS_LOCK_ACTIONS.get(idx as usize) {
                 let mut st = state.borrow_mut();
                 st.config.caps_lock = val.to_string();
-                sync_bindings_and_dirty(&ui, &st);
             }
         });
     }
 
     macro_rules! bind_modifier_cb {
         ($method:ident, $field:ident) => {{
-            let ui_weak = ui.as_weak();
             let state = state.clone();
             ui.$method(move |idx| {
-                let Some(ui) = ui_weak.upgrade() else { return };
                 if let Some(&val) = ASCII_SWITCH_ACTIONS.get(idx as usize) {
                     let mut st = state.borrow_mut();
                     st.config.$field = val.to_string();
-                    sync_bindings_and_dirty(&ui, &st);
                 }
             });
         }};
@@ -1153,7 +1197,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 .push(KeyBindingRule::new(when, &accept, kind, action_value));
             ui.set_new_binding_accept(SharedString::default());
             ui.set_capturing_key(false);
-            sync_bindings_and_dirty(&ui, &st);
+            sync_bindings(&ui, &st);
         });
     }
 
@@ -1165,7 +1209,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let mut st = state.borrow_mut();
             if (idx as usize) < st.config.extra_bindings.len() {
                 st.config.extra_bindings.remove(idx as usize);
-                sync_bindings_and_dirty(&ui, &st);
+                sync_bindings(&ui, &st);
             }
         });
     }

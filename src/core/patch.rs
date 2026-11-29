@@ -116,11 +116,12 @@ pub fn render_custom_yaml(existing_raw: Option<&str>, state: &RimeConfigState) -
     format!("# Managed by Rime Desktop (unmanaged keys are preserved)\n{body}")
 }
 
-/// Renders `<schema_id>.custom.yaml` updating only candidate spelling-hint settings
-/// while preserving all unmanaged user patches (never injects `switches/@N/reset`).
-pub fn render_schema_spelling_hints_yaml(
+/// Renders `<schema_id>.custom.yaml`, optionally updating spelling hints and/or
+/// modified `switches/@N/reset` default entries while preserving all unmanaged keys.
+pub fn render_schema_custom_yaml(
     existing_raw: Option<&str>,
-    show_spelling_hints: bool,
+    show_spelling_hints: Option<bool>,
+    switch_resets: &[(usize, i32)],
 ) -> String {
     let mut root_map = existing_raw
         .and_then(|s| serde_yaml_ng::from_str::<Value>(s).ok())
@@ -133,29 +134,50 @@ pub fn render_schema_spelling_hints_yaml(
         .cloned()
         .unwrap_or_default();
 
-    patch_map.remove(Value::String("translator/spelling_hints".into()));
-    patch_map.remove(Value::String("translator/always_show_comments".into()));
-    remove_nested_key(&mut patch_map, &["translator", "spelling_hints"]);
-    remove_nested_key(&mut patch_map, &["translator", "always_show_comments"]);
+    if let Some(show) = show_spelling_hints {
+        patch_map.remove(Value::String("translator/spelling_hints".into()));
+        patch_map.remove(Value::String("translator/always_show_comments".into()));
+        remove_nested_key(&mut patch_map, &["translator", "spelling_hints"]);
+        remove_nested_key(&mut patch_map, &["translator", "always_show_comments"]);
 
-    patch_map.insert(
-        Value::String("translator/spelling_hints".into()),
-        Value::Number(serde_yaml_ng::Number::from(if show_spelling_hints {
-            8
-        } else {
-            0
-        })),
-    );
-    patch_map.insert(
-        Value::String("translator/always_show_comments".into()),
-        Value::Bool(show_spelling_hints),
-    );
+        patch_map.insert(
+            Value::String("translator/spelling_hints".into()),
+            Value::Number(serde_yaml_ng::Number::from(if show { 8 } else { 0 })),
+        );
+        patch_map.insert(
+            Value::String("translator/always_show_comments".into()),
+            Value::Bool(show),
+        );
+    }
+
+    for &(idx, reset_val) in switch_resets {
+        let key_str = format!("switches/@{idx}/reset");
+        patch_map.remove(Value::String(key_str.clone()));
+        let idx_seg = format!("@{idx}");
+        if let Some(Value::Mapping(sw_map)) = patch_map.get_mut(&Value::String("switches".into())) {
+            remove_nested_key(sw_map, &[&idx_seg, "reset"]);
+        }
+        patch_map.insert(
+            Value::String(key_str),
+            Value::Number(serde_yaml_ng::Number::from(reset_val)),
+        );
+    }
 
     root_map.insert(Value::String("patch".into()), Value::Mapping(patch_map));
 
     let body = serde_yaml_ng::to_string(&Value::Mapping(root_map))
         .unwrap_or_else(|_| "patch: {}\n".to_string());
     format!("# Managed by Rime Desktop (unmanaged keys are preserved)\n{body}")
+}
+
+/// Renders `<schema_id>.custom.yaml` updating only candidate spelling-hint settings
+/// while preserving all unmanaged user patches (never injects `switches/@N/reset`).
+#[allow(dead_code)]
+pub fn render_schema_spelling_hints_yaml(
+    existing_raw: Option<&str>,
+    show_spelling_hints: bool,
+) -> String {
+    render_schema_custom_yaml(existing_raw, Some(show_spelling_hints), &[])
 }
 
 fn remove_managed_aliases(patch: &mut Mapping, include_schema_list: bool) {
@@ -412,6 +434,45 @@ pub fn save_previously_selected_schema(user_dir: &Path, schema_id: &str) -> Resu
     Ok(())
 }
 
+/// Updates `var/option/<name>` entries inside `user.yaml` while preserving all existing fields.
+pub fn save_user_yaml_options(user_dir: &Path, updates: &[(String, bool)]) -> Result<(), String> {
+    if updates.is_empty() {
+        return Ok(());
+    }
+    let path = user_dir.join("user.yaml");
+    let mut root_map = fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_yaml_ng::from_str::<Value>(&s).ok())
+        .and_then(|v| v.as_mapping().cloned())
+        .unwrap_or_default();
+
+    let mut var_map = root_map
+        .get(Value::String("var".into()))
+        .and_then(Value::as_mapping)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut option_map = var_map
+        .get(Value::String("option".into()))
+        .and_then(Value::as_mapping)
+        .cloned()
+        .unwrap_or_default();
+
+    for (name, val) in updates {
+        option_map.insert(Value::String(name.clone()), Value::Bool(*val));
+    }
+
+    var_map.insert(Value::String("option".into()), Value::Mapping(option_map));
+    root_map.insert(Value::String("var".into()), Value::Mapping(var_map));
+
+    let body = serde_yaml_ng::to_string(&Value::Mapping(root_map))
+        .map_err(|e| format!("序列化 user.yaml 失败：{e}"))?;
+    let tmp = user_dir.join(".user.yaml.tmp");
+    fs::write(&tmp, body).map_err(|e| format!("写入 user.yaml 临时文件失败：{e}"))?;
+    fs::rename(&tmp, &path).map_err(|e| format!("保存 user.yaml 失败：{e}"))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -531,5 +592,50 @@ patch:
         );
         let bindings = patch["key_binder/bindings/+"].as_sequence().unwrap();
         assert_eq!(bindings, &vec![Value::String("dummy_binding".into())]);
+    }
+
+    #[test]
+    fn renders_switch_resets_and_updates_user_yaml_options_preserving_other_keys() {
+        let existing_custom = r#"
+patch:
+  emoji_suggestion:
+    opencc_config: emoji.json
+"#;
+        let out = render_schema_custom_yaml(Some(existing_custom), None, &[(1, 1), (3, 0)]);
+        assert!(out.contains("emoji_suggestion"));
+        assert!(out.contains("switches/@1/reset: 1"));
+        assert!(out.contains("switches/@3/reset: 0"));
+
+        let tmp = std::env::temp_dir().join("rime_desktop_user_yaml_opts_test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(
+            tmp.join("user.yaml"),
+            r#"
+var:
+  previously_selected_schema: double_pinyin_flypy
+  option:
+    full_shape: false
+"#,
+        )
+        .unwrap();
+
+        save_user_yaml_options(
+            &tmp,
+            &[("ascii_punct".to_string(), true), ("emoji".to_string(), false)],
+        )
+        .unwrap();
+
+        let saved: Value =
+            serde_yaml_ng::from_str(&fs::read_to_string(tmp.join("user.yaml")).unwrap()).unwrap();
+        assert_eq!(
+            saved["var"]["previously_selected_schema"].as_str(),
+            Some("double_pinyin_flypy")
+        );
+        assert_eq!(saved["var"]["option"]["full_shape"].as_bool(), Some(false));
+        assert_eq!(saved["var"]["option"]["ascii_punct"].as_bool(), Some(true));
+        assert_eq!(saved["var"]["option"]["emoji"].as_bool(), Some(false));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
