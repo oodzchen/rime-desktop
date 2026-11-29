@@ -1,11 +1,18 @@
 [Desktop Entry]
 Type=Application
-Name=裘钟
-Name[en]=Rime Desktop
-Comment=Rime 输入法可视化配置工具
-Comment[en]=Visual Configuration Manager for Rime Input Method
+Name=Rime Desktop
+Name[zh_CN]=裘钟
+Name[zh_TW]=裘钟
+Name[zh_HK]=裘钟
+Name[zh]=裘钟
+GenericName=Rime Configuration Manager
+GenericName[zh_CN]=Rime 输入法配置工具
+Comment=Visual Configuration Manager for Rime Input Method
+Comment[zh_CN]=Rime 输入法可视化配置工具
+Comment[zh]=Rime 输入法可视化配置工具
 Exec=rime-desktop
-Icon=fcitx-rime
+Icon=rime-desktop
+StartupWMClass=rime-desktop
 Terminal=false
 Categories=Settings;Utility;
-Keywords=rime;fcitx5;ibus;input;pinyin;
+Keywords=rime;fcitx5;ibus;input;pinyin;qiuzhong;裘钟;

@@ -121,6 +121,24 @@ jobs:
         shell: pwsh
         run: cargo build --release --locked --target "${{ matrix.target }}"
 
+      - name: Verify static CRT (no VCRUNTIME140.dll dependency)
+        shell: pwsh
+        run: |
+          $exe = "target/${{ matrix.target }}/release/rime-desktop.exe"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path $vswhere) {
+            $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+            $dumpbin = Get-ChildItem -Path "$vsPath\VC\Tools\MSVC" -Filter dumpbin.exe -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($dumpbin) {
+              $deps = & $dumpbin.FullName /dependents $exe | Out-String
+              Write-Host $deps
+              if ($deps -match 'VCRUNTIME140') {
+                Write-Error "Unexpected dynamic dependency on VCRUNTIME140.dll detected!"
+                exit 1
+              }
+            }
+          }
+
       - name: Package portable Windows archive
         shell: pwsh
         run: |

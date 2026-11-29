@@ -44,6 +44,9 @@ WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "$WORK_DIR"' EXIT
 
 # 1. Portable tar.gz bundle
+ICON_SRC_DIR="$REPO_ROOT/assets/icons/hicolor"
+ICON_SIZES=(16 24 32 48 64 128 256 512)
+
 TAR_NAME="rime-desktop-v${VERSION}-linux-${PKG_ARCH}"
 TAR_ROOT="$WORK_DIR/tar/${TAR_NAME}"
 mkdir -p "$TAR_ROOT"
@@ -52,6 +55,10 @@ install -m 0644 "$REPO_ROOT/packaging/rime-desktop.desktop" "$TAR_ROOT/rime-desk
 install -m 0755 "$REPO_ROOT/packaging/install.sh" "$TAR_ROOT/install.sh"
 install -m 0644 "$REPO_ROOT/LICENSE" "$TAR_ROOT/LICENSE"
 install -m 0644 "$REPO_ROOT/README.md" "$TAR_ROOT/README.md"
+for sz in "${ICON_SIZES[@]}"; do
+    install -Dm0644 "${ICON_SRC_DIR}/${sz}x${sz}/apps/rime-desktop.png" \
+        "$TAR_ROOT/icons/hicolor/${sz}x${sz}/apps/rime-desktop.png"
+done
 tar -C "$WORK_DIR/tar" -czf "$OUT_DIR/${TAR_NAME}.tar.gz" "$TAR_NAME"
 
 # 2. Debian .deb package
@@ -65,6 +72,22 @@ install -m 0755 "$BINARY_PATH" "$DEB_ROOT/usr/bin/rime-desktop"
 install -m 0644 "$REPO_ROOT/packaging/rime-desktop.desktop" "$DEB_ROOT/usr/share/applications/rime-desktop.desktop"
 install -m 0644 "$REPO_ROOT/LICENSE" "$DEB_ROOT/usr/share/doc/rime-desktop/copyright"
 install -m 0644 "$REPO_ROOT/README.md" "$DEB_ROOT/usr/share/doc/rime-desktop/README.md"
+for sz in "${ICON_SIZES[@]}"; do
+    install -Dm0644 "${ICON_SRC_DIR}/${sz}x${sz}/apps/rime-desktop.png" \
+        "$DEB_ROOT/usr/share/icons/hicolor/${sz}x${sz}/apps/rime-desktop.png"
+done
+
+cat > "$DEB_ROOT/DEBIAN/postinst" <<'EOF'
+#!/bin/sh
+set -e
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -f -t /usr/share/icons/hicolor >/dev/null 2>&1 || true
+fi
+if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+fi
+EOF
+chmod 0755 "$DEB_ROOT/DEBIAN/postinst"
 
 INSTALLED_KB="$(du -sk "$DEB_ROOT/usr" | awk '{print $1}')"
 cat > "$DEB_ROOT/DEBIAN/control" <<EOF
@@ -109,12 +132,24 @@ Cross-platform visual configuration and schema package manager for the Rime inpu
 rm -rf %{buildroot}
 install -Dm0755 "${BINARY_PATH}" "%{buildroot}%{_bindir}/rime-desktop"
 install -Dm0644 "${REPO_ROOT}/packaging/rime-desktop.desktop" "%{buildroot}%{_datadir}/applications/rime-desktop.desktop"
+for sz in 16 24 32 48 64 128 256 512; do
+    install -Dm0644 "${ICON_SRC_DIR}/\${sz}x\${sz}/apps/rime-desktop.png" "%{buildroot}%{_datadir}/icons/hicolor/\${sz}x\${sz}/apps/rime-desktop.png"
+done
 install -Dm0644 "${REPO_ROOT}/LICENSE" "%{buildroot}%{_datadir}/licenses/rime-desktop/LICENSE"
 install -Dm0644 "${REPO_ROOT}/README.md" "%{buildroot}%{_datadir}/doc/rime-desktop/README.md"
+
+%post
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -f -t %{_datadir}/icons/hicolor >/dev/null 2>&1 || true
+fi
+if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database %{_datadir}/applications >/dev/null 2>&1 || true
+fi
 
 %files
 %{_bindir}/rime-desktop
 %{_datadir}/applications/rime-desktop.desktop
+%{_datadir}/icons/hicolor/*/apps/rime-desktop.png
 %{_datadir}/licenses/rime-desktop/LICENSE
 %{_datadir}/doc/rime-desktop/README.md
 EOF

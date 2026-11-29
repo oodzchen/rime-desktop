@@ -34,17 +34,53 @@ install -m 0755 "$BINARY_PATH" "$APP_DIR/Contents/MacOS/rime-desktop"
 install -m 0644 "$REPO_ROOT/LICENSE" "$APP_DIR/Contents/Resources/LICENSE"
 install -m 0644 "$REPO_ROOT/README.md" "$APP_DIR/Contents/Resources/README.md"
 
+# Generate AppIcon.icns from master PNG on macOS
+ICON_SRC="$REPO_ROOT/assets/icons/rime-desktop.png"
+if [ -f "$ICON_SRC" ] && command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
+    ICONSET_DIR="$WORK_DIR/AppIcon.iconset"
+    mkdir -p "$ICONSET_DIR"
+    sips -z 16 16     "$ICON_SRC" --out "$ICONSET_DIR/icon_16x16.png" >/dev/null
+    sips -z 32 32     "$ICON_SRC" --out "$ICONSET_DIR/icon_16x16@2x.png" >/dev/null
+    sips -z 32 32     "$ICON_SRC" --out "$ICONSET_DIR/icon_32x32.png" >/dev/null
+    sips -z 64 64     "$ICON_SRC" --out "$ICONSET_DIR/icon_32x32@2x.png" >/dev/null
+    sips -z 128 128   "$ICON_SRC" --out "$ICONSET_DIR/icon_128x128.png" >/dev/null
+    sips -z 256 256   "$ICON_SRC" --out "$ICONSET_DIR/icon_128x128@2x.png" >/dev/null
+    sips -z 256 256   "$ICON_SRC" --out "$ICONSET_DIR/icon_256x256.png" >/dev/null
+    sips -z 512 512   "$ICON_SRC" --out "$ICONSET_DIR/icon_256x256@2x.png" >/dev/null
+    cp "$ICON_SRC" "$ICONSET_DIR/icon_512x512.png"
+    iconutil -c icns "$ICONSET_DIR" -o "$APP_DIR/Contents/Resources/AppIcon.icns"
+fi
+
+# Localized display names: English = Rime Desktop, Chinese = 裘钟
+mkdir -p "$APP_DIR/Contents/Resources/en.lproj" \
+    "$APP_DIR/Contents/Resources/zh-Hans.lproj" \
+    "$APP_DIR/Contents/Resources/zh-Hant.lproj"
+cat > "$APP_DIR/Contents/Resources/en.lproj/InfoPlist.strings" <<'EOF'
+CFBundleDisplayName = "Rime Desktop";
+CFBundleName = "Rime Desktop";
+EOF
+cat > "$APP_DIR/Contents/Resources/zh-Hans.lproj/InfoPlist.strings" <<'EOF'
+CFBundleDisplayName = "裘钟";
+CFBundleName = "裘钟";
+EOF
+cat > "$APP_DIR/Contents/Resources/zh-Hant.lproj/InfoPlist.strings" <<'EOF'
+CFBundleDisplayName = "裘钟";
+CFBundleName = "裘钟";
+EOF
+
 cat > "$APP_DIR/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
     <key>CFBundleDevelopmentRegion</key>
-    <string>zh_CN</string>
+    <string>en</string>
     <key>CFBundleDisplayName</key>
-    <string>裘钟</string>
+    <string>Rime Desktop</string>
     <key>CFBundleExecutable</key>
     <string>rime-desktop</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>io.github.oodzchen.rime-desktop</string>
     <key>CFBundleInfoDictionaryVersion</key>
@@ -57,6 +93,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
     <string>${VERSION}</string>
     <key>CFBundleVersion</key>
     <string>${VERSION}</string>
+    <key>LSHasLocalizedDisplayName</key>
+    <true/>
     <key>LSMinimumSystemVersion</key>
     <string>12.0</string>
     <key>NSHighResolutionCapable</key>

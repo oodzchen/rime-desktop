@@ -211,8 +211,9 @@ component BinaryRadio inherits HorizontalLayout {
 
 export component MainWindow inherits Window {
     title: "裘钟";
+    icon: @image-url("../assets/icons/hicolor/256x256/apps/rime-desktop.png");
     in property <string> app-font-family: "";
-    in property <string> app-version: "v0.6.1";
+    in property <string> app-version: "v0.6.2";
     default-font-family: root.app-font-family;
     preferred-width: 960px;
     preferred-height: 680px;
@@ -429,8 +430,15 @@ export component MainWindow inherits Window {
                     spacing: 16px;
 
                     HorizontalLayout {
-                        spacing: 8px;
+                        spacing: 10px;
                         alignment: start;
+
+                        Image {
+                            source: @image-url("../assets/icons/hicolor/64x64/apps/rime-desktop.png");
+                            width: 28px;
+                            height: 28px;
+                            image-fit: contain;
+                        }
 
                         Text {
                             text: "裘钟";
@@ -539,6 +547,17 @@ export component MainWindow inherits Window {
                 HorizontalLayout {
                     spacing: 8px;
                     alignment: start;
+
+                    VerticalLayout {
+                        alignment: center;
+
+                        Image {
+                            source: @image-url("../assets/icons/hicolor/48x48/apps/rime-desktop.png");
+                            width: 22px;
+                            height: 22px;
+                            image-fit: contain;
+                        }
+                    }
 
                     Text {
                         text: "裘钟";
@@ -1838,7 +1857,18 @@ export component MainWindow inherits Window {
                             spacing: 22px;
 
                             VerticalLayout {
-                                spacing: 4px;
+                                spacing: 6px;
+
+                                HorizontalLayout {
+                                    alignment: center;
+
+                                    Image {
+                                        source: @image-url("../assets/icons/hicolor/128x128/apps/rime-desktop.png");
+                                        width: 64px;
+                                        height: 64px;
+                                        image-fit: contain;
+                                    }
+                                }
 
                                 Text {
                                     text: "裘钟";

@@ -1238,6 +1238,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let force_setup = std::env::args().any(|a| a == "--setup");
 
     let ui = MainWindow::new()?;
+    let _ = slint::set_xdg_app_id("rime-desktop");
     ui.set_app_font_family(detect_cjk_font_family().into());
     ui.set_app_version(concat!("v", env!("CARGO_PKG_VERSION")).into());
     let state = Rc::new(RefCell::new(AppState::new(force_setup)));
