@@ -17,7 +17,7 @@
 
 ## 安装
 
-请前往 [GitHub Releases 最新版本](https://github.com/oodzchen/rime-desktop/releases/latest)（当前最新：`v0.6.4`）下载对应平台的安装包：
+请前往 [GitHub Releases 最新版本](https://github.com/oodzchen/rime-desktop/releases/latest) 下载对应平台的安装包：
 
 - **Windows（`x86_64` / `aarch64`）**：下载 `rime-desktop-v*-windows-*.zip`，解压后直接双击运行 `rime-desktop.exe`（已静态链接运行库，无需额外安装依赖）。
 - **macOS（Apple Silicon `aarch64` / Intel `x86_64`）**：下载 `rime-desktop-v*-macos-*.dmg`，打开后将 `RimeDesktop.app` 拖入「应用程序」文件夹即可。若首次打开提示无法验证开发者，可在终端执行 `xattr -cr /Applications/RimeDesktop.app` 后重试。
