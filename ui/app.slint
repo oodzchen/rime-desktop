@@ -29,6 +29,25 @@ export struct PackageItemRow {
     has_update: bool,
 }
 
+export struct AdvancedFieldRow {
+    yaml_key: string,
+    label_zh: string,
+    section_zh: string,
+    show_section_header: bool,
+    control_kind: int,
+    is_complex_yaml: bool,
+    value_text: string,
+    radio_label_a: string,
+    radio_label_b: string,
+    radio_selected_b: bool,
+    select_options: [string],
+    select_index: int,
+    int_value: int,
+    int_min: int,
+    int_max: int,
+    modified: bool,
+}
+
 component NavItem inherits Rectangle {
     in property <string> label;
     in property <bool> active: false;
@@ -205,7 +224,7 @@ export component MainWindow inherits Window {
     // Gate state: false on first launch until a Rime directory is confirmed and saved.
     in-out property <bool> directory-configured: false;
 
-    // Navigation: 0 = 通用, 1 = 快捷键, 2 = 方案库
+    // Navigation: 0 = 通用, 1 = 快捷键, 2 = 方案库, 3 = 高级
     in-out property <int> active-tab: 0;
 
     // Directory selector
@@ -349,6 +368,25 @@ export component MainWindow inherits Window {
     callback mirror-preset-selected(int);
     callback save-network-settings();
     callback poll-package-events();
+
+    // 高级（当前方案全字段表单与原始 YAML 编辑器打开）
+    in property <[string]> advanced-file-options: [];
+    in-out property <int> advanced-selected-file-index: 0;
+    in property <string> advanced-file-path-hint: "";
+    in property <string> advanced-summary-text: "";
+    in-out property <string> advanced-filter-text: "";
+    in property <string> advanced-status-text: "";
+    in property <bool> advanced-status-is-error: false;
+    in property <[AdvancedFieldRow]> advanced-fields: [];
+
+    callback advanced-file-selected(int);
+    callback advanced-filter-changed(string);
+    callback advanced-open-file-clicked();
+    callback advanced-reload-file-clicked();
+    callback advanced-field-text-edited(string, string);
+    callback advanced-field-radio-changed(int, string, bool);
+    callback advanced-field-select-changed(int, string, string);
+    callback advanced-field-int-changed(string, int);
 
     // ============================================================
     // 首次启动：无边框无底色居中目录选择表单
@@ -528,6 +566,12 @@ export component MainWindow inherits Window {
                         label: "方案库";
                         active: root.active-tab == 2;
                         clicked => { root.active-tab = 2; }
+                    }
+
+                    NavItem {
+                        label: "高级";
+                        active: root.active-tab == 3;
+                        clicked => { root.active-tab = 3; }
                     }
                 }
             }
@@ -1293,6 +1337,315 @@ export component MainWindow inherits Window {
                                 width: parent.width - 12px;
                                 height: 1px;
                                 background: root.subtle-border;
+                            }
+                        }
+                    }
+                }
+
+                // TAB 3: 高级
+                if root.active-tab == 3 : VerticalBox {
+                    padding: 16px;
+                    spacing: 12px;
+
+                    HorizontalLayout {
+                        spacing: 12px;
+
+                        Text {
+                            text: "高级配置";
+                            font-size: 15px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+
+                        Rectangle {
+                            horizontal-stretch: 1;
+                        }
+
+                        if root.advanced-summary-text != "" : Text {
+                            text: root.advanced-summary-text;
+                            font-size: 12px;
+                            opacity: 0.72;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    Rectangle {
+                        border-width: 1px;
+                        border-color: root.subtle-border;
+                        border-radius: 6px;
+                        background: Palette.alternate-background;
+                        vertical-stretch: 0;
+
+                        VerticalLayout {
+                            padding: 10px;
+                            spacing: 8px;
+
+                            HorizontalLayout {
+                                height: root.control-height;
+                                spacing: 8px;
+
+                                Text {
+                                    text: "配置文件：";
+                                    width: 68px;
+                                    font-size: 13px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+
+                                ComboBox {
+                                    horizontal-stretch: 1;
+                                    height: root.control-height;
+                                    model: root.advanced-file-options;
+                                    current-index <=> root.advanced-selected-file-index;
+                                    selected(val) => {
+                                        root.advanced-file-selected(root.advanced-selected-file-index);
+                                    }
+                                }
+
+                                Button {
+                                    height: root.control-height;
+                                    text: "重新读取";
+                                    clicked => { root.advanced-reload-file-clicked(); }
+                                }
+
+                                Button {
+                                    height: root.control-height;
+                                    text: "打开文件";
+                                    clicked => { root.advanced-open-file-clicked(); }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                height: root.control-height;
+                                spacing: 8px;
+
+                                Text {
+                                    text: "筛选字段：";
+                                    width: 68px;
+                                    font-size: 13px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+
+                                LineEdit {
+                                    horizontal-stretch: 1;
+                                    height: root.control-height;
+                                    placeholder-text: "输入中文名称、选项文案、YAML 键名或字段值过滤...";
+                                    text <=> root.advanced-filter-text;
+                                    edited(val) => {
+                                        root.advanced-filter-changed(val);
+                                    }
+                                }
+                            }
+
+                            if root.advanced-file-path-hint != "" : Text {
+                                text: root.advanced-file-path-hint;
+                                font-size: 11px;
+                                opacity: 0.68;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    if root.advanced-status-text != "" : Rectangle {
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: root.advanced-status-is-error ? #d9534f : root.subtle-border;
+                        background: Palette.alternate-background;
+                        min-height: 36px;
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            padding-top: 6px;
+                            padding-bottom: 6px;
+
+                            Text {
+                                horizontal-stretch: 1;
+                                text: root.advanced-status-text;
+                                font-size: 12px;
+                                color: root.advanced-status-is-error ? #e05252 : Palette.foreground;
+                                wrap: word-wrap;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+
+                    if root.advanced-fields.length == 0 : Rectangle {
+                        vertical-stretch: 1;
+                        border-width: 1px;
+                        border-color: root.subtle-border;
+                        border-radius: 6px;
+                        background: Palette.alternate-background;
+
+                        Text {
+                            text: "当前配置文件暂无可展示的字段，或尚未创建该自定义文件。\n可点击上方“打开文件”创建并编辑原始 YAML，编辑后点击“重新读取”。";
+                            font-size: 13px;
+                            opacity: 0.65;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    if root.advanced-fields.length > 0 : Rectangle {
+                        vertical-stretch: 1;
+                        border-width: 1px;
+                        border-color: root.subtle-border;
+                        border-radius: 6px;
+                        background: Palette.background;
+                        clip: true;
+
+                        ScrollView {
+                            VerticalBox {
+                                padding-left: 12px;
+                                padding-right: 12px;
+                                padding-top: 8px;
+                                padding-bottom: 12px;
+                                spacing: 0px;
+                                alignment: start;
+
+                                for row[idx] in root.advanced-fields : VerticalLayout {
+                                    spacing: 0px;
+
+                                    if row.show_section_header : VerticalLayout {
+                                        padding-top: idx == 0 ? 4px : 14px;
+                                        padding-bottom: 4px;
+                                        spacing: 4px;
+
+                                        Text {
+                                            text: row.section_zh;
+                                            font-size: 12px;
+                                            font-weight: 700;
+                                            opacity: 0.78;
+                                        }
+
+                                        Rectangle {
+                                            height: 1px;
+                                            background: Palette.accent-background.transparentize(0.65);
+                                        }
+                                    }
+
+                                    if !row.show_section_header && idx > 0 : Rectangle {
+                                        height: 1px;
+                                        background: root.subtle-border;
+                                    }
+
+                                    HorizontalLayout {
+                                        padding-top: 7px;
+                                        padding-bottom: 7px;
+                                        spacing: 14px;
+
+                                        VerticalLayout {
+                                            width: 248px;
+                                            alignment: center;
+                                            spacing: 3px;
+
+                                            HorizontalLayout {
+                                                spacing: 6px;
+                                                alignment: start;
+
+                                                Text {
+                                                    horizontal-stretch: 1;
+                                                    text: row.label_zh;
+                                                    font-size: 13px;
+                                                    font-weight: 600;
+                                                    wrap: word-wrap;
+                                                    vertical-alignment: center;
+                                                }
+
+                                                if row.modified : Rectangle {
+                                                    height: 18px;
+                                                    width: mod-tag.preferred-width + 10px;
+                                                    border-radius: 4px;
+                                                    background: Palette.accent-background;
+
+                                                    mod-tag := Text {
+                                                        text: "已修改";
+                                                        font-size: 10px;
+                                                        font-weight: 600;
+                                                        color: Palette.accent-foreground;
+                                                        horizontal-alignment: center;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+
+                                                if row.is_complex_yaml : Rectangle {
+                                                    height: 18px;
+                                                    width: yaml-tag.preferred-width + 10px;
+                                                    border-radius: 4px;
+                                                    border-width: 1px;
+                                                    border-color: root.subtle-border;
+                                                    background: Palette.alternate-background;
+
+                                                    yaml-tag := Text {
+                                                        text: "YAML";
+                                                        font-size: 10px;
+                                                        opacity: 0.75;
+                                                        horizontal-alignment: center;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                            }
+
+                                            Text {
+                                                text: row.yaml_key;
+                                                font-size: 11px;
+                                                opacity: 0.56;
+                                                overflow: elide;
+                                            }
+                                        }
+
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            alignment: center;
+
+                                            if row.control_kind == 1 : BinaryRadio {
+                                                label-a: row.radio_label_a;
+                                                label-b: row.radio_label_b;
+                                                selected-b: row.radio_selected_b;
+                                                changed(sel_b) => {
+                                                    root.advanced-field-radio-changed(idx, row.yaml_key, sel_b);
+                                                }
+                                            }
+
+                                            if row.control_kind == 2 : ComboBox {
+                                                horizontal-stretch: 1;
+                                                height: root.control-height;
+                                                model: row.select_options;
+                                                current-index: row.select_index;
+                                                selected(val) => {
+                                                    root.advanced-field-select-changed(idx, row.yaml_key, val);
+                                                }
+                                            }
+
+                                            if row.control_kind == 3 : HorizontalLayout {
+                                                alignment: start;
+
+                                                SpinBox {
+                                                    width: 120px;
+                                                    height: root.control-height;
+                                                    minimum: row.int_min;
+                                                    maximum: row.int_max;
+                                                    value: row.int_value;
+                                                    edited(v) => {
+                                                        root.advanced-field-int-changed(row.yaml_key, v);
+                                                    }
+                                                }
+                                            }
+
+                                            if row.control_kind == 0 : LineEdit {
+                                                horizontal-stretch: 1;
+                                                height: root.control-height;
+                                                text: row.value_text;
+                                                placeholder-text: row.is_complex_yaml ? "原始 YAML 表达式" : "（空字符串）";
+                                                edited(val) => {
+                                                    root.advanced-field-text-edited(row.yaml_key, val);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

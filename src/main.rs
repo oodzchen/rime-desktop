@@ -1,6 +1,11 @@
 mod core;
 mod platform;
 
+use crate::core::advanced::{
+    compile_pending_edits, discover_advanced_files, ensure_openable_file, format_flow_yaml,
+    load_advanced_fields, save_advanced_file_edits, AdvancedFieldItem, AdvancedFileEntry,
+    AdvancedSaveTarget, FieldControl, PendingAdvancedEdit,
+};
 use crate::core::config::{
     load_effective_config, load_schema_switches, load_spelling_hints, target_label_zh,
     targets_for_action_kind, KeyBindingRule, RimeConfigState, SchemaSwitchesState,
@@ -20,11 +25,12 @@ use crate::core::patch::{
 use crate::core::schema::{scan_schemas, schema_file_exists, SchemaEntry};
 use crate::platform::{
     apply_schema_after_deploy, deploy_profile, detect_cjk_font_family, detect_profiles,
-    expand_user_path, load_saved_app_config, query_active_schema_runtime, resolve_profile_for_dir,
-    save_app_config, FrontendKind, NetworkSettings, RimeProfile, SavedAppConfig,
+    expand_user_path, load_saved_app_config, open_file_in_default_editor,
+    query_active_schema_runtime, resolve_profile_for_dir, save_app_config, FrontendKind,
+    NetworkSettings, RimeProfile, SavedAppConfig,
 };
 use slint::platform::Key;
-use slint::{ModelRc, SharedString, VecModel};
+use slint::{Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -75,6 +81,13 @@ struct AppState {
     remote_versions: HashMap<String, String>,
     package_filter: i32,
     active_cancel_token: Option<CancelToken>,
+    advanced_files: Vec<AdvancedFileEntry>,
+    advanced_file_index: i32,
+    advanced_fields_all: Vec<AdvancedFieldItem>,
+    advanced_filter: String,
+    advanced_pending_edits: HashMap<String, PendingAdvancedEdit>,
+    advanced_status: Option<(bool, String)>,
+    advanced_model: Rc<VecModel<AdvancedFieldRow>>,
 }
 
 impl AppState {
@@ -115,6 +128,13 @@ impl AppState {
             remote_versions: HashMap::new(),
             package_filter: 0,
             active_cancel_token: None,
+            advanced_files: Vec::new(),
+            advanced_file_index: 0,
+            advanced_fields_all: Vec::new(),
+            advanced_filter: String::new(),
+            advanced_pending_edits: HashMap::new(),
+            advanced_status: None,
+            advanced_model: Rc::new(VecModel::default()),
         };
 
         if state.active_profile.is_some() {
@@ -182,6 +202,265 @@ impl AppState {
             .unwrap_or_default();
         self.locally_detected_packages =
             detect_local_package_ids(&profile.user_dir, &self.catalog);
+        self.refresh_advanced_files(false);
+    }
+
+    fn refresh_advanced_files(&mut self, preserve_filename: bool) {
+        let Some(profile) = self.active_profile.as_ref() else {
+            self.advanced_files.clear();
+            self.advanced_file_index = 0;
+            self.advanced_fields_all.clear();
+            self.advanced_pending_edits.clear();
+            self.advanced_model.set_vec(Vec::new());
+            return;
+        };
+
+        let prev_name = if preserve_filename {
+            self.advanced_files
+                .get(self.advanced_file_index as usize)
+                .map(|f| f.filename.clone())
+        } else {
+            None
+        };
+
+        self.advanced_files = discover_advanced_files(profile, &self.config.active_schema);
+        self.advanced_file_index = prev_name
+            .and_then(|name| self.advanced_files.iter().position(|f| f.filename == name))
+            .unwrap_or(0) as i32;
+        self.load_selected_advanced_file();
+    }
+
+    fn load_selected_advanced_file(&mut self) {
+        self.advanced_pending_edits.clear();
+        self.advanced_fields_all.clear();
+        let (Some(profile), Some(entry)) = (
+            self.active_profile.as_ref(),
+            self.advanced_files.get(self.advanced_file_index as usize),
+        ) else {
+            self.advanced_status = None;
+            self.rebuild_advanced_model();
+            return;
+        };
+        match load_advanced_fields(profile, entry, &self.discovered_schemas) {
+            Ok(fields) => {
+                self.advanced_fields_all = fields;
+                self.advanced_status = None;
+            }
+            Err(err) => {
+                self.advanced_status = Some((true, err));
+            }
+        }
+        self.rebuild_advanced_model();
+    }
+
+    fn advanced_summary_text(&self) -> String {
+        let total = self.advanced_fields_all.len();
+        let dirty = self.advanced_pending_edits.len();
+        if dirty == 0 {
+            format!("共 {total} 项字段")
+        } else {
+            format!("共 {total} 项字段 · {dirty} 项待保存")
+        }
+    }
+
+    fn rebuild_advanced_model(&self) {
+        let query = self.advanced_filter.trim().to_lowercase();
+        let mut last_section: Option<&str> = None;
+        let mut rows = Vec::new();
+
+        for item in &self.advanced_fields_all {
+            let pending = self.advanced_pending_edits.get(&item.yaml_key);
+            let modified = pending.is_some();
+
+            let (
+                control_kind,
+                is_complex_yaml,
+                value_text,
+                radio_label_a,
+                radio_label_b,
+                radio_selected_b,
+                select_options_vec,
+                select_index,
+                int_value,
+                int_min,
+                int_max,
+                search_hay_extra,
+            ) = match &item.control {
+                FieldControl::Radio {
+                    options,
+                    selected_b,
+                } => {
+                    let cur_sel_b = match pending {
+                        Some(PendingAdvancedEdit::Typed(v)) => *v == options[1].value,
+                        _ => *selected_b,
+                    };
+                    let extra = format!(
+                        "{} {} {}",
+                        options[0].label_zh,
+                        options[1].label_zh,
+                        format_flow_yaml(if cur_sel_b {
+                            &options[1].value
+                        } else {
+                            &options[0].value
+                        })
+                    );
+                    (
+                        1,
+                        false,
+                        String::new(),
+                        options[0].label_zh.clone(),
+                        options[1].label_zh.clone(),
+                        cur_sel_b,
+                        Vec::new(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        extra,
+                    )
+                }
+                FieldControl::Select {
+                    options,
+                    selected_index,
+                } => {
+                    let cur_idx = match pending {
+                        Some(PendingAdvancedEdit::Typed(v)) => options
+                            .iter()
+                            .position(|opt| opt.value == *v)
+                            .unwrap_or(*selected_index),
+                        _ => *selected_index,
+                    };
+                    let labels: Vec<String> =
+                        options.iter().map(|opt| opt.label_zh.clone()).collect();
+                    let extra = labels.join(" ");
+                    (
+                        2,
+                        false,
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        false,
+                        labels,
+                        cur_idx as i32,
+                        0,
+                        0,
+                        0,
+                        extra,
+                    )
+                }
+                FieldControl::Int { value, min, max } => {
+                    let cur_val = match pending {
+                        Some(PendingAdvancedEdit::Typed(v)) => v
+                            .as_i64()
+                            .and_then(|n| i32::try_from(n).ok())
+                            .unwrap_or(*value),
+                        _ => *value,
+                    };
+                    (
+                        3,
+                        false,
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        false,
+                        Vec::new(),
+                        0,
+                        cur_val.clamp(*min, *max),
+                        *min,
+                        *max,
+                        cur_val.to_string(),
+                    )
+                }
+                FieldControl::Text {
+                    value,
+                    is_complex_yaml,
+                } => {
+                    let cur_text = match pending {
+                        Some(PendingAdvancedEdit::RawText(s)) => s.clone(),
+                        _ => value.clone(),
+                    };
+                    (
+                        0,
+                        *is_complex_yaml,
+                        cur_text.clone(),
+                        String::new(),
+                        String::new(),
+                        false,
+                        Vec::new(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        cur_text,
+                    )
+                }
+            };
+
+            if !query.is_empty() {
+                let hay_label = item.label_zh.to_lowercase();
+                let hay_key = item.yaml_key.to_lowercase();
+                let hay_sec = item.section_zh.to_lowercase();
+                let hay_val = search_hay_extra.to_lowercase();
+                if !hay_label.contains(&query)
+                    && !hay_key.contains(&query)
+                    && !hay_sec.contains(&query)
+                    && !hay_val.contains(&query)
+                {
+                    continue;
+                }
+            }
+
+            let show_section_header = last_section != Some(item.section_zh.as_str());
+            last_section = Some(item.section_zh.as_str());
+
+            let shared_select: Vec<SharedString> = select_options_vec
+                .into_iter()
+                .map(SharedString::from)
+                .collect();
+
+            rows.push(AdvancedFieldRow {
+                yaml_key: item.yaml_key.clone().into(),
+                label_zh: item.label_zh.clone().into(),
+                section_zh: item.section_zh.clone().into(),
+                show_section_header,
+                control_kind,
+                is_complex_yaml,
+                value_text: value_text.into(),
+                radio_label_a: radio_label_a.into(),
+                radio_label_b: radio_label_b.into(),
+                radio_selected_b,
+                select_options: ModelRc::new(VecModel::from(shared_select)),
+                select_index,
+                int_value,
+                int_min,
+                int_max,
+                modified,
+            });
+        }
+
+        self.advanced_model.set_vec(rows);
+    }
+
+    fn advanced_path_hint(&self) -> String {
+        let Some(entry) = self.advanced_files.get(self.advanced_file_index as usize) else {
+            return String::new();
+        };
+        let src_desc = entry
+            .source_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| format!("{}（尚未创建）", entry.open_path.display()));
+        match &entry.save_target {
+            AdvancedSaveTarget::DirectPatchFile(target) => {
+                format!("当前文件：{src_desc} · 保存写入用户补丁文件：{target} (patch:)")
+            }
+            AdvancedSaveTarget::DirectPlainFile(target) => {
+                format!("当前文件：{src_desc} · 保存写入：{target}")
+            }
+            AdvancedSaveTarget::RouteToCustomPatch(target) => {
+                format!("只读源预设：{src_desc} · 修改将在保存时安全写入：{target} (patch:)")
+            }
+        }
     }
 
     fn rendered_yaml(&self) -> String {
@@ -217,6 +496,13 @@ impl AppState {
         let Some(profile) = self.active_profile.clone() else {
             return Err("未选择配置目录".to_string());
         };
+
+        let compiled_advanced = if !self.advanced_pending_edits.is_empty() {
+            Some(compile_pending_edits(&self.advanced_pending_edits)?)
+        } else {
+            None
+        };
+
         let active_schema = self.config.active_schema.clone();
         let schema_changed = active_schema != self.initial_active_schema;
         let hints_changed = self.config.show_spelling_hints != self.initial_spelling_hints;
@@ -287,16 +573,41 @@ impl AppState {
             }
         }
 
+        let mut advanced_written = false;
+        if let Some(adv_edits) = compiled_advanced {
+            if let Some(entry) = self
+                .advanced_files
+                .get(self.advanced_file_index as usize)
+                .cloned()
+            {
+                save_advanced_file_edits(&profile, &entry, &adv_edits)?;
+                self.advanced_pending_edits.clear();
+                self.existing_custom_raw =
+                    fs::read_to_string(profile.user_dir.join("default.custom.yaml")).ok();
+                self.advanced_status = Some((
+                    false,
+                    format!(
+                        "已保存 {} 项修改到 {}。",
+                        adv_edits.len(),
+                        entry.patch_target_filename
+                    ),
+                ));
+                advanced_written = true;
+            }
+        }
+
         self.initial_active_schema = active_schema.clone();
         self.initial_spelling_hints = self.config.show_spelling_hints;
         self.initial_switches = self.config.switches.clone();
         self.config.schema_modified = false;
 
-        let reapply_schema = if (schema_changed || switches_changed) && !active_schema.is_empty() {
-            Some(active_schema)
-        } else {
-            None
-        };
+        let reapply_schema =
+            if (schema_changed || switches_changed || advanced_written) && !active_schema.is_empty()
+            {
+                Some(active_schema)
+            } else {
+                None
+            };
         let ascii_mode_override = if reapply_schema.is_some()
             && self.config.switches.ascii_mode.supported
         {
@@ -547,6 +858,27 @@ fn sync_all_widgets(ui: &MainWindow, st: &AppState) {
 
     sync_bindings(ui, st);
     sync_packages_ui(ui, st);
+    sync_advanced_meta_ui(ui, st);
+}
+
+fn sync_advanced_meta_ui(ui: &MainWindow, st: &AppState) {
+    let options: Vec<SharedString> = st
+        .advanced_files
+        .iter()
+        .map(|f| f.display_label.clone().into())
+        .collect();
+    ui.set_advanced_file_options(ModelRc::new(VecModel::from(options)));
+    ui.set_advanced_selected_file_index(st.advanced_file_index);
+    ui.set_advanced_file_path_hint(st.advanced_path_hint().into());
+    ui.set_advanced_summary_text(st.advanced_summary_text().into());
+    ui.set_advanced_filter_text(st.advanced_filter.clone().into());
+    if let Some((is_err, ref msg)) = st.advanced_status {
+        ui.set_advanced_status_is_error(is_err);
+        ui.set_advanced_status_text(msg.clone().into());
+    } else {
+        ui.set_advanced_status_is_error(false);
+        ui.set_advanced_status_text(SharedString::default());
+    }
 }
 
 fn sync_schema_switches_ui(ui: &MainWindow, sw: &SchemaSwitchesState) {
@@ -849,6 +1181,8 @@ fn run_inspect_cli() {
             "方案库已纳管包: {pkgs}, 本地目录自动探测方案: {}",
             local_detected.len()
         );
+        let adv_files = discover_advanced_files(first, &cfg.active_schema);
+        println!("高级可编辑配置文件: {}", adv_files.len());
     }
 }
 
@@ -874,6 +1208,7 @@ fn main() -> Result<(), slint::PlatformError> {
             .collect();
         labels.push("自定义目录".into());
         ui.set_preset_labels(ModelRc::new(VecModel::from(labels)));
+        ui.set_advanced_fields(ModelRc::from(st.advanced_model.clone()));
         sync_target_dropdown(&ui, 0);
         sync_all_widgets(&ui, &st);
     }
@@ -1001,14 +1336,30 @@ fn main() -> Result<(), slint::PlatformError> {
         let state = state.clone();
         ui.on_save_and_deploy_clicked(move || {
             let Some(ui) = ui_weak.upgrade() else { return };
-            let mut st = state.borrow_mut();
-            match st.persist_all() {
-                Ok(res) => {
-                    sync_bindings(&ui, &st);
-                    if let Err(e) = deploy_profile(&res.profile) {
+            let res = {
+                let mut st = state.borrow_mut();
+                match st.persist_all() {
+                    Ok(r) => {
+                        let status = st.advanced_status.clone();
+                        st.load_selected_advanced_file();
+                        st.advanced_status = status;
+                        sync_bindings(&ui, &st);
+                        sync_advanced_meta_ui(&ui, &st);
+                        Ok(r)
+                    }
+                    Err(err) => {
+                        st.advanced_status = Some((true, err.clone()));
+                        sync_advanced_meta_ui(&ui, &st);
+                        Err(err)
+                    }
+                }
+            };
+            match res {
+                Ok(r) => {
+                    if let Err(e) = deploy_profile(&r.profile) {
                         eprintln!("{e}");
-                    } else if let Some(schema_id) = res.reapply_schema {
-                        apply_schema_after_deploy(&res.profile, &schema_id, res.ascii_mode_override);
+                    } else if let Some(schema_id) = r.reapply_schema {
+                        apply_schema_after_deploy(&r.profile, &schema_id, r.ascii_mode_override);
                     }
                 }
                 Err(e) => eprintln!("{e}"),
@@ -1043,6 +1394,8 @@ fn main() -> Result<(), slint::PlatformError> {
                     ui.set_opt_spelling_hints(hints);
                     sync_schema_switches_ui(&ui, &st.config.switches);
                 }
+                st.refresh_advanced_files(true);
+                sync_advanced_meta_ui(&ui, &st);
             }
         });
     }
@@ -1652,6 +2005,175 @@ fn main() -> Result<(), slint::PlatformError> {
                         }
                     }
                 }
+            }
+        });
+    }
+
+    // 高级配置表单与文件编辑器打开 callbacks
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_advanced_file_selected(move |idx| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let mut st = state.borrow_mut();
+            st.advanced_file_index = idx;
+            st.load_selected_advanced_file();
+            sync_advanced_meta_ui(&ui, &st);
+        });
+    }
+
+    {
+        let state = state.clone();
+        ui.on_advanced_filter_changed(move |text| {
+            let mut st = state.borrow_mut();
+            st.advanced_filter = text.to_string();
+            st.rebuild_advanced_model();
+        });
+    }
+
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_advanced_reload_file_clicked(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let mut st = state.borrow_mut();
+            st.load_selected_advanced_file();
+            if st.advanced_status.is_none() {
+                st.advanced_status = Some((false, "已重新读取文件最新字段。".to_string()));
+            }
+            sync_advanced_meta_ui(&ui, &st);
+        });
+    }
+
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_advanced_open_file_clicked(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let mut st = state.borrow_mut();
+            let Some(profile) = st.active_profile.clone() else {
+                st.advanced_status = Some((true, "未选择有效的 Rime 配置目录。".to_string()));
+                sync_advanced_meta_ui(&ui, &st);
+                return;
+            };
+            let Some(entry) = st.advanced_files.get(st.advanced_file_index as usize).cloned() else {
+                st.advanced_status = Some((true, "当前没有可打开的配置文件。".to_string()));
+                sync_advanced_meta_ui(&ui, &st);
+                return;
+            };
+            match ensure_openable_file(&profile, &entry)
+                .and_then(|path| open_file_in_default_editor(&path).map(|()| path))
+            {
+                Ok(path) => {
+                    st.advanced_status = Some((
+                        false,
+                        format!(
+                            "已使用系统默认编辑器打开：{}（修改保存后可点击“重新读取”）",
+                            path.display()
+                        ),
+                    ));
+                    if !entry.exists_on_disk {
+                        st.refresh_advanced_files(true);
+                    }
+                }
+                Err(err) => {
+                    st.advanced_status = Some((true, err));
+                }
+            }
+            sync_advanced_meta_ui(&ui, &st);
+        });
+    }
+
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_advanced_field_text_edited(move |yaml_key, new_text| {
+            let mut st = state.borrow_mut();
+            st.advanced_pending_edits.insert(
+                yaml_key.to_string(),
+                PendingAdvancedEdit::RawText(new_text.to_string()),
+            );
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_advanced_summary_text(st.advanced_summary_text().into());
+            }
+        });
+    }
+
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_advanced_field_radio_changed(move |row_idx, yaml_key, sel_b| {
+            let mut st = state.borrow_mut();
+            let chosen = st
+                .advanced_fields_all
+                .iter()
+                .find(|item| item.yaml_key == yaml_key.as_str())
+                .and_then(|item| match &item.control {
+                    FieldControl::Radio { options, .. } => {
+                        Some(if sel_b { &options[1].value } else { &options[0].value }.clone())
+                    }
+                    _ => None,
+                });
+            let Some(val) = chosen else { return };
+            st.advanced_pending_edits
+                .insert(yaml_key.to_string(), PendingAdvancedEdit::Typed(val));
+            let idx = row_idx as usize;
+            if let Some(mut row) = st.advanced_model.row_data(idx) {
+                row.radio_selected_b = sel_b;
+                row.modified = true;
+                st.advanced_model.set_row_data(idx, row);
+            }
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_advanced_summary_text(st.advanced_summary_text().into());
+            }
+        });
+    }
+
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_advanced_field_select_changed(move |row_idx, yaml_key, chosen_label| {
+            let mut st = state.borrow_mut();
+            let matched = st
+                .advanced_fields_all
+                .iter()
+                .find(|item| item.yaml_key == yaml_key.as_str())
+                .and_then(|item| match &item.control {
+                    FieldControl::Select { options, .. } => options
+                        .iter()
+                        .enumerate()
+                        .find(|(_, opt)| opt.label_zh == chosen_label.as_str())
+                        .map(|(i, opt)| (i, opt.value.clone())),
+                    _ => None,
+                });
+            let Some((opt_idx, val)) = matched else {
+                return;
+            };
+            st.advanced_pending_edits
+                .insert(yaml_key.to_string(), PendingAdvancedEdit::Typed(val));
+            let idx = row_idx as usize;
+            if let Some(mut row) = st.advanced_model.row_data(idx) {
+                row.select_index = opt_idx as i32;
+                row.modified = true;
+                st.advanced_model.set_row_data(idx, row);
+            }
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_advanced_summary_text(st.advanced_summary_text().into());
+            }
+        });
+    }
+
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_advanced_field_int_changed(move |yaml_key, new_val| {
+            let mut st = state.borrow_mut();
+            st.advanced_pending_edits.insert(
+                yaml_key.to_string(),
+                PendingAdvancedEdit::Typed(serde_yaml_ng::Value::Number(new_val.into())),
+            );
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_advanced_summary_text(st.advanced_summary_text().into());
             }
         });
     }

@@ -534,3 +534,31 @@ fn trigger_command(program: &str, args: &[&str], label: &str) -> Result<String, 
         Err(err) => Err(format!("执行 {program} 失败：{err}")),
     }
 }
+
+/// Open a configuration file in the OS default editor/viewer without blocking the UI.
+pub fn open_file_in_default_editor(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    let mut cmd = {
+        let mut c = Command::new("xdg-open");
+        c.arg(path);
+        c
+    };
+
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = Command::new("open");
+        c.arg(path);
+        c
+    };
+
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = Command::new("cmd");
+        c.args(["/C", "start", ""]).arg(path);
+        c
+    };
+
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|err| format!("无法用系统默认编辑器打开 {}: {err}", path.display()))
+}
