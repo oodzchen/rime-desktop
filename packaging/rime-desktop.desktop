@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Rime 桌面配置
+Name[en]=Rime Desktop
+Comment=Rime 输入法可视化配置工具
+Comment[en]=Visual Configuration Manager for Rime Input Method
+Exec=rime-desktop
+Icon=fcitx-rime
+Terminal=false
+Categories=Settings;Utility;
+Keywords=rime;fcitx5;ibus;input;pinyin;

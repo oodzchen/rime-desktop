@@ -1,0 +1,479 @@
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FrontendKind {
+    Fcitx5,
+    IBus,
+    Squirrel,
+    Weasel,
+    Custom,
+}
+
+impl FrontendKind {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            FrontendKind::Fcitx5 => "Fcitx5",
+            FrontendKind::IBus => "IBus",
+            FrontendKind::Squirrel => "鼠须管",
+            FrontendKind::Weasel => "小狼毫",
+            FrontendKind::Custom => "自定义目录",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RimeProfile {
+    pub frontend: FrontendKind,
+    pub label: String,
+    pub user_dir: PathBuf,
+    pub shared_dirs: Vec<PathBuf>,
+    pub exists: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedAppConfig {
+    pub frontend: FrontendKind,
+    pub user_dir: PathBuf,
+}
+
+fn app_config_path() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join("rime-desktop").join("settings.yaml"))
+}
+
+pub fn load_saved_app_config() -> Option<SavedAppConfig> {
+    let path = app_config_path()?;
+    let raw = fs::read_to_string(path).ok()?;
+    serde_yaml_ng::from_str::<SavedAppConfig>(&raw).ok()
+}
+
+pub fn save_app_config(cfg: &SavedAppConfig) -> Result<(), String> {
+    let path = app_config_path().ok_or_else(|| "无法定位应用配置目录".to_string())?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建应用配置目录失败：{e}"))?;
+    }
+    let body = serde_yaml_ng::to_string(cfg).map_err(|e| format!("序列化应用配置失败：{e}"))?;
+    fs::write(&path, body).map_err(|e| format!("保存应用配置失败：{e}"))
+}
+
+/// Detects the preferred Simplified Chinese UI font family for the current OS.
+pub fn detect_cjk_font_family() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(out) = Command::new("fc-match")
+            .args(["-f", "%{family}\n", ":lang=zh-cn"])
+            .output()
+        {
+            if out.status.success() {
+                let raw = String::from_utf8_lossy(&out.stdout);
+                if let Some(first_line) = raw.lines().next() {
+                    if let Some(family) = first_line.split(',').next() {
+                        let trimmed = family.trim();
+                        if !trimmed.is_empty() {
+                            return trimmed.to_string();
+                        }
+                    }
+                }
+            }
+        }
+        "Noto Sans CJK SC".to_string()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "PingFang SC".to_string()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "Microsoft YaHei UI".to_string()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        "Noto Sans CJK SC".to_string()
+    }
+}
+
+pub fn default_shared_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    #[cfg(target_os = "linux")]
+    {
+        for candidate in [
+            "/usr/share/rime-data",
+            "/usr/local/share/rime-data",
+            "/var/lib/rime-data",
+        ] {
+            let path = PathBuf::from(candidate);
+            if path.is_dir() {
+                dirs.push(path);
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let path = PathBuf::from("/Library/Input Methods/Squirrel.app/Contents/SharedSupport");
+        if path.is_dir() {
+            dirs.push(path);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        for env_key in ["ProgramFiles(x86)", "ProgramFiles"] {
+            if let Ok(base) = std::env::var(env_key) {
+                let rime_root = PathBuf::from(base).join("Rime");
+                if let Ok(entries) = fs::read_dir(rime_root) {
+                    for entry in entries.flatten() {
+                        let data_dir = entry.path().join("data");
+                        if data_dir.is_dir() {
+                            dirs.push(data_dir);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    dirs
+}
+
+/// Detects known Rime profiles for the current operating system.
+pub fn detect_profiles() -> Vec<RimeProfile> {
+    let shared_dirs = default_shared_dirs();
+    let mut profiles = Vec::new();
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(data_dir) = dirs::data_dir() {
+            let fcitx5_dir = data_dir.join("fcitx5").join("rime");
+            let exists = fcitx5_dir.is_dir();
+            profiles.push(RimeProfile {
+                frontend: FrontendKind::Fcitx5,
+                label: "Fcitx5".to_string(),
+                user_dir: fcitx5_dir,
+                shared_dirs: shared_dirs.clone(),
+                exists,
+            });
+        }
+        if let Some(config_dir) = dirs::config_dir() {
+            let ibus_dir = config_dir.join("ibus").join("rime");
+            let exists = ibus_dir.is_dir();
+            profiles.push(RimeProfile {
+                frontend: FrontendKind::IBus,
+                label: "IBus".to_string(),
+                user_dir: ibus_dir,
+                shared_dirs: shared_dirs.clone(),
+                exists,
+            });
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = dirs::home_dir() {
+            let squirrel_dir = home.join("Library").join("Rime");
+            let exists = squirrel_dir.is_dir();
+            profiles.push(RimeProfile {
+                frontend: FrontendKind::Squirrel,
+                label: "鼠须管".to_string(),
+                user_dir: squirrel_dir,
+                shared_dirs: shared_dirs.clone(),
+                exists,
+            });
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(roaming) = dirs::config_dir() {
+            let weasel_dir = roaming.join("Rime");
+            let exists = weasel_dir.is_dir();
+            profiles.push(RimeProfile {
+                frontend: FrontendKind::Weasel,
+                label: "小狼毫".to_string(),
+                user_dir: weasel_dir,
+                shared_dirs: shared_dirs.clone(),
+                exists,
+            });
+        }
+    }
+
+    // Sort existing profiles first.
+    profiles.sort_by_key(|p| !p.exists);
+    profiles
+}
+
+/// Expands leading `~` in user-typed paths.
+pub fn expand_user_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        if let Some(home) = dirs::home_dir() {
+            return home.join(rest);
+        }
+    } else if trimmed == "~" {
+        if let Some(home) = dirs::home_dir() {
+            return home;
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
+/// Resolves a profile from a typed directory path, matching detected frontends if applicable.
+pub fn resolve_profile_for_dir(path: PathBuf, detected: &[RimeProfile]) -> RimeProfile {
+    if let Some(matched) = detected.iter().find(|p| p.user_dir == path) {
+        return matched.clone();
+    }
+    let exists = path.is_dir();
+    let lower = path.to_string_lossy().to_lowercase();
+    let frontend = if lower.contains("fcitx5") {
+        FrontendKind::Fcitx5
+    } else if lower.contains("ibus") {
+        FrontendKind::IBus
+    } else if lower.contains("library/rime") {
+        FrontendKind::Squirrel
+    } else {
+        FrontendKind::Custom
+    };
+    RimeProfile {
+        frontend,
+        label: frontend.display_name().to_string(),
+        user_dir: path,
+        shared_dirs: default_shared_dirs(),
+        exists,
+    }
+}
+
+/// Triggers Rime deployment for the selected profile.
+pub fn deploy_profile(profile: &RimeProfile) -> Result<String, String> {
+    match profile.frontend {
+        FrontendKind::Fcitx5 => trigger_fcitx5_subconfig("deploy", "重新部署"),
+        FrontendKind::IBus => trigger_ibus_deploy(&profile.user_dir, &profile.shared_dirs),
+        FrontendKind::Squirrel => trigger_command(
+            "/Library/Input Methods/Squirrel.app/Contents/MacOS/Squirrel",
+            &["--reload"],
+            "鼠须管重新部署",
+        ),
+        FrontendKind::Weasel => trigger_weasel("/deploy", "小狼毫重新部署"),
+        FrontendKind::Custom => {
+            Err("当前为自定义目录，请在对应输入法前端手动执行重新部署。".to_string())
+        }
+    }
+}
+
+/// Queries the live active schema from the running frontend (Fcitx5 D-Bus) if available.
+pub fn query_active_schema_runtime(profile: &RimeProfile) -> Option<String> {
+    if profile.frontend != FrontendKind::Fcitx5 {
+        return None;
+    }
+    fcitx5_get_current_schema()
+}
+
+/// Switches the running frontend's active schema after deploy completes.
+pub fn select_active_schema_after_deploy(profile: &RimeProfile, schema_id: &str) {
+    if profile.frontend != FrontendKind::Fcitx5 || schema_id.is_empty() {
+        return;
+    }
+    let schema = schema_id.to_string();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        for _ in 0..50 {
+            if fcitx5_list_has_schema(&schema) {
+                fcitx5_set_schema(&schema);
+                if fcitx5_get_current_schema().as_deref() == Some(schema.as_str()) {
+                    return;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+    });
+}
+
+fn fcitx5_get_current_schema() -> Option<String> {
+    let out = Command::new("busctl")
+        .args([
+            "--user",
+            "call",
+            "org.fcitx.Fcitx5",
+            "/rime",
+            "org.fcitx.Fcitx.Rime1",
+            "GetCurrentSchema",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    // Format: s "double_pinyin_flypy"
+    let first_quote = stdout.find('"')?;
+    let rest = &stdout[first_quote + 1..];
+    let second_quote = rest.find('"')?;
+    let schema = rest[..second_quote].trim();
+    if schema.is_empty() {
+        None
+    } else {
+        Some(schema.to_string())
+    }
+}
+
+fn fcitx5_list_has_schema(schema: &str) -> bool {
+    let Ok(out) = Command::new("busctl")
+        .args([
+            "--user",
+            "call",
+            "org.fcitx.Fcitx5",
+            "/rime",
+            "org.fcitx.Fcitx.Rime1",
+            "ListAllSchemas",
+        ])
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    stdout.contains(&format!("\"{schema}\""))
+}
+
+fn fcitx5_set_schema(schema: &str) {
+    let ok = Command::new("busctl")
+        .args([
+            "--user",
+            "call",
+            "org.fcitx.Fcitx5",
+            "/rime",
+            "org.fcitx.Fcitx.Rime1",
+            "SetSchema",
+            "s",
+            schema,
+        ])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !ok {
+        let _ = Command::new("gdbus")
+            .args([
+                "call",
+                "--session",
+                "--dest",
+                "org.fcitx.Fcitx5",
+                "--object-path",
+                "/rime",
+                "--method",
+                "org.fcitx.Fcitx.Rime1.SetSchema",
+                schema,
+            ])
+            .output();
+    }
+}
+
+/// Triggers Rime user data sync for the selected profile.
+#[allow(dead_code)]
+pub fn sync_profile(profile: &RimeProfile) -> Result<String, String> {
+    match profile.frontend {
+        FrontendKind::Fcitx5 => trigger_fcitx5_subconfig("sync", "用户资料同步"),
+        FrontendKind::Squirrel => trigger_command(
+            "/Library/Input Methods/Squirrel.app/Contents/MacOS/Squirrel",
+            &["--sync"],
+            "鼠须管同步",
+        ),
+        FrontendKind::Weasel => trigger_weasel("/sync", "小狼毫同步"),
+        FrontendKind::IBus | FrontendKind::Custom => {
+            Err("当前前端暂不支持直接触发同步操作。".to_string())
+        }
+    }
+}
+
+fn trigger_fcitx5_subconfig(action: &str, label: &str) -> Result<String, String> {
+    let uri = format!("fcitx://config/addon/rime/{action}");
+
+    let busctl_res = Command::new("busctl")
+        .args([
+            "--user",
+            "call",
+            "org.fcitx.Fcitx5",
+            "/controller",
+            "org.fcitx.Fcitx.Controller1",
+            "SetConfig",
+            "sv",
+            &uri,
+            "s",
+            "",
+        ])
+        .output();
+
+    if let Ok(out) = busctl_res {
+        if out.status.success() {
+            return Ok(format!("已通过 Fcitx5 D-Bus 触发{label}。"));
+        }
+    }
+
+    let gdbus_res = Command::new("gdbus")
+        .args([
+            "call",
+            "--session",
+            "--dest",
+            "org.fcitx.Fcitx5",
+            "--object-path",
+            "/controller",
+            "--method",
+            "org.fcitx.Fcitx.Controller1.SetConfig",
+            &uri,
+            "<''>",
+        ])
+        .output();
+
+    match gdbus_res {
+        Ok(out) if out.status.success() => Ok(format!("已通过 Fcitx5 D-Bus 触发{label}。")),
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            Err(format!("调用 Fcitx5 D-Bus 失败：{}", stderr.trim()))
+        }
+        Err(err) => Err(format!("无法执行 busctl/gdbus：{err}")),
+    }
+}
+
+fn trigger_ibus_deploy(user_dir: &Path, shared_dirs: &[PathBuf]) -> Result<String, String> {
+    let shared = shared_dirs
+        .first()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|| "/usr/share/rime-data".to_string());
+    let user = user_dir.to_string_lossy().to_string();
+    trigger_command(
+        "rime_deployer",
+        &["--build", &user, &shared],
+        "IBus 重新部署",
+    )
+}
+
+fn trigger_weasel(flag: &str, label: &str) -> Result<String, String> {
+    #[cfg(target_os = "windows")]
+    {
+        for env_key in ["ProgramFiles(x86)", "ProgramFiles"] {
+            if let Ok(base) = std::env::var(env_key) {
+                let rime_root = PathBuf::from(base).join("Rime");
+                if let Ok(entries) = fs::read_dir(rime_root) {
+                    for entry in entries.flatten() {
+                        let exe = entry.path().join("WeaselDeployer.exe");
+                        if exe.is_file() {
+                            return trigger_command(&exe.to_string_lossy(), &[flag], label);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    trigger_command("WeaselDeployer.exe", &[flag], label)
+}
+
+fn trigger_command(program: &str, args: &[&str], label: &str) -> Result<String, String> {
+    match Command::new(program).args(args).output() {
+        Ok(out) if out.status.success() => Ok(format!("已触发{label}。")),
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            Err(format!("{label}失败：{}", stderr.trim()))
+        }
+        Err(err) => Err(format!("执行 {program} 失败：{err}")),
+    }
+}

@@ -1,0 +1,27 @@
+[package]
+name = "rime-desktop"
+version = "0.1.0"
+edition = "2024"
+description = "Lightweight cross-platform visual configuration manager for the Rime input method engine"
+license = "GPL-3.0-or-later"
+readme = "README.md"
+
+[dependencies]
+slint = "1.19"
+serde = { version = "1", features = ["derive"] }
+serde_yaml_ng = "0.10"
+dirs = "7"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+rfd = "0.18"
+
+[build-dependencies]
+slint-build = "1.19"
+
+[features]
+default = []
+skia = ["slint/renderer-skia"]
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 1

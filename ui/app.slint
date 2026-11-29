@@ -1,0 +1,928 @@
+import {
+    Button,
+    ComboBox,
+    GroupBox,
+    LineEdit,
+    ListView,
+    Palette,
+    ScrollView,
+    SpinBox,
+    Switch,
+    VerticalBox,
+} from "std-widgets.slint";
+
+export struct KeyBindingRow {
+    when_label: string,
+    accept: string,
+    action_label: string,
+}
+
+component NavItem inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 36px;
+    border-radius: 6px;
+    background: active ? Palette.accent-background : (touch.has-hover ? Palette.alternate-background : transparent);
+
+    touch := TouchArea {
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 10px;
+        spacing: 8px;
+
+        Text {
+            text: root.label;
+            color: active ? Palette.accent-foreground : Palette.foreground;
+            font-weight: active ? 600 : 400;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+        }
+    }
+}
+
+component KeyCaptureButton inherits FocusScope {
+    in property <string> value: "";
+    in property <string> placeholder: "点击捕获按键";
+    in-out property <bool> capturing: false;
+    callback key-captured(string, bool, bool, bool, bool);
+
+    height: 32px;
+
+    changed has-focus => {
+        if (!self.has-focus && self.capturing) {
+            self.capturing = false;
+        }
+    }
+
+    key-pressed(event) => {
+        if (self.capturing) {
+            self.key-captured(
+                event.text,
+                event.modifiers.control,
+                event.modifiers.shift,
+                event.modifiers.alt,
+                event.modifiers.meta,
+            );
+            return accept;
+        }
+        return reject;
+    }
+
+    Rectangle {
+        height: 32px;
+        border-radius: 4px;
+        border-width: 1px;
+        border-color: root.capturing ? Palette.accent-background : Palette.border;
+        background: root.capturing
+            ? Palette.accent-background
+            : (capture-touch.has-hover ? Palette.alternate-background : Palette.background);
+
+        capture-touch := TouchArea {
+            clicked => {
+                if (root.capturing) {
+                    root.capturing = false;
+                } else {
+                    root.capturing = true;
+                    root.focus();
+                }
+            }
+        }
+
+        Text {
+            text: root.capturing
+                ? "请按下按键..."
+                : (root.value != "" ? root.value : root.placeholder);
+            color: root.capturing ? Palette.accent-foreground : Palette.foreground;
+            font-weight: (root.capturing || root.value != "") ? 600 : 400;
+            opacity: (!root.capturing && root.value == "") ? 0.65 : 1.0;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component RadioOption inherits TouchArea {
+    in property <string> label;
+    in property <bool> selected: false;
+
+    height: 32px;
+    width: content.preferred-width + 8px;
+
+    content := HorizontalLayout {
+        spacing: 7px;
+        alignment: start;
+
+        VerticalLayout {
+            alignment: center;
+
+            Rectangle {
+                width: 16px;
+                height: 16px;
+                border-radius: 8px;
+                border-width: root.selected ? 2px : 1.5px;
+                border-color: root.selected ? Palette.accent-background : Palette.border;
+                background: Palette.background;
+
+                if root.selected : Rectangle {
+                    x: 4px;
+                    y: 4px;
+                    width: 8px;
+                    height: 8px;
+                    border-radius: 4px;
+                    background: Palette.accent-background;
+                }
+            }
+        }
+
+        Text {
+            text: root.label;
+            vertical-alignment: center;
+            color: Palette.foreground;
+        }
+    }
+}
+
+component BinaryRadio inherits HorizontalLayout {
+    in property <string> label-a;
+    in property <string> label-b;
+    in property <bool> selected-b: false;
+    callback changed(bool);
+
+    height: 32px;
+    spacing: 24px;
+    alignment: start;
+
+    RadioOption {
+        label: root.label-a;
+        selected: !root.selected-b;
+        clicked => {
+            if (root.selected-b) {
+                root.changed(false);
+            }
+        }
+    }
+
+    RadioOption {
+        label: root.label-b;
+        selected: root.selected-b;
+        clicked => {
+            if (!root.selected-b) {
+                root.changed(true);
+            }
+        }
+    }
+}
+
+export component MainWindow inherits Window {
+    title: "Rime 桌面配置";
+    in property <string> app-font-family: "";
+    default-font-family: root.app-font-family;
+    preferred-width: 960px;
+    preferred-height: 680px;
+    min-width: 780px;
+    min-height: 520px;
+
+    private property <length> control-height: 32px;
+    private property <color> subtle-border: Palette.border.transparentize(0.6);
+
+    // Gate state: false on first launch until a Rime directory is confirmed and saved.
+    in-out property <bool> directory-configured: false;
+
+    // Navigation: 0 = 通用, 1 = 快捷键
+    in-out property <int> active-tab: 0;
+
+    // Directory selector
+    in property <[string]> preset-labels: [];
+    in-out property <int> selected-preset-index: 0;
+    in property <bool> is-custom-dir: false;
+    in-out property <string> dir-input: "";
+    in property <string> setup-error: "";
+
+    // Dirty flag & test input box
+    in property <bool> has-unsaved-changes: false;
+    in-out property <string> test-input-text: "";
+
+    // 通用 -> 方案
+    in property <[string]> schema-options: [];
+    in-out property <int> active-schema-index: 0;
+    in-out property <int> page-size: 5;
+    in-out property <string> switcher-hotkey: "";
+    in-out property <bool> capturing-switcher-hotkey: false;
+    in-out property <bool> opt-digit-separator-ascii: true;
+    in-out property <bool> opt-spelling-hints: true;
+
+    // 通用 -> 修饰键
+    in-out property <bool> good-old-caps-lock: true;
+    in property <[string]> caps-lock-options: [
+        "清除编码并切英文",
+        "提交编码并切英文",
+        "提交候选词并切英文",
+        "不处理",
+    ];
+    in property <[string]> modifier-options: [
+        "提交编码并切英文",
+        "提交候选词并切英文",
+        "临时英文模式",
+        "清除编码并切英文",
+        "不处理",
+        "切换到英文模式",
+        "切换到中文模式",
+    ];
+    in-out property <int> caps-lock-index: 0;
+    in-out property <int> shift-l-index: 0;
+    in-out property <int> shift-r-index: 4;
+    in-out property <int> control-l-index: 4;
+    in-out property <int> control-r-index: 4;
+
+    // 快捷键设置
+    in property <[KeyBindingRow]> key-bindings: [];
+    in property <[string]> when-options: [
+        "有候选菜单时",
+        "输入编码时",
+        "翻页状态时",
+        "始终生效",
+    ];
+    in property <[string]> action-kind-options: [
+        "发送按键",
+        "切换开关",
+        "切换方案",
+    ];
+    in property <[string]> target-value-options: [];
+    in-out property <int> new-binding-when-index: 0;
+    in-out property <string> new-binding-accept: "";
+    in-out property <bool> capturing-key: false;
+    in-out property <int> new-binding-action-kind-index: 0;
+    in-out property <int> new-binding-target-index: 0;
+
+    // Callbacks
+    callback preset-selected(int);
+    callback browse-directory-clicked();
+    callback apply-directory-clicked();
+    callback reload-clicked();
+    callback save-clicked();
+    callback save-and-deploy-clicked();
+
+    callback active-schema-changed(int);
+    callback page-size-changed(int);
+    callback switcher-hotkey-captured(string, bool, bool, bool, bool);
+    callback opt-digit-separator-ascii-changed(bool);
+    callback opt-spelling-hints-changed(bool);
+
+    callback good-old-caps-toggled(bool);
+    callback caps-lock-changed(int);
+    callback shift-l-changed(int);
+    callback shift-r-changed(int);
+    callback control-l-changed(int);
+    callback control-r-changed(int);
+
+    callback key-captured(string, bool, bool, bool, bool);
+    callback action-kind-changed(int);
+    callback add-custom-binding();
+    callback remove-binding(int);
+
+    // ============================================================
+    // 首次启动：无边框无底色居中目录选择表单
+    // ============================================================
+    if !root.directory-configured : Rectangle {
+        background: Palette.background;
+
+        VerticalLayout {
+            alignment: center;
+
+            HorizontalLayout {
+                alignment: center;
+
+                VerticalBox {
+                    width: 520px;
+                    padding: 16px;
+                    spacing: 16px;
+
+                    Text {
+                        text: "指定 Rime 配置目录";
+                        font-size: 20px;
+                        font-weight: 700;
+                    }
+
+                    VerticalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: "配置来源：";
+                            font-size: 13px;
+                            font-weight: 600;
+                        }
+                        ComboBox {
+                            height: root.control-height;
+                            model: root.preset-labels;
+                            current-index <=> root.selected-preset-index;
+                            selected(_) => {
+                                root.preset-selected(root.selected-preset-index);
+                            }
+                        }
+                    }
+
+                    VerticalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: "Rime 用户配置目录路径：";
+                            font-size: 13px;
+                            font-weight: 600;
+                        }
+                        HorizontalLayout {
+                            height: root.control-height;
+                            spacing: 8px;
+
+                            LineEdit {
+                                horizontal-stretch: 1;
+                                height: root.control-height;
+                                read-only: !root.is-custom-dir;
+                                placeholder-text: "请输入或选择目录路径";
+                                text <=> root.dir-input;
+                            }
+
+                            if root.is-custom-dir : Button {
+                                height: root.control-height;
+                                text: "浏览";
+                                clicked => { root.browse-directory-clicked(); }
+                            }
+                        }
+                    }
+
+                    if root.setup-error != "" : Text {
+                        text: root.setup-error;
+                        font-size: 12px;
+                        color: #e05252;
+                        wrap: word-wrap;
+                    }
+
+                    HorizontalLayout {
+                        alignment: end;
+                        padding-top: 6px;
+
+                        Button {
+                            height: root.control-height;
+                            text: "保存目录并进入设置";
+                            primary: true;
+                            clicked => { root.apply-directory-clicked(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ============================================================
+    // 完整设置界面
+    // ============================================================
+    if root.directory-configured : VerticalLayout {
+        spacing: 0px;
+
+        // 顶部栏
+        Rectangle {
+            height: 48px;
+            background: Palette.alternate-background;
+
+            HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                spacing: 12px;
+
+                Text {
+                    text: "Rime 桌面配置";
+                    font-size: 16px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                }
+
+                Rectangle {
+                    horizontal-stretch: 1;
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    width: parent.width * 30%;
+
+                    HorizontalLayout {
+                        height: root.control-height;
+                        spacing: 8px;
+
+                        LineEdit {
+                            horizontal-stretch: 1;
+                            height: root.control-height;
+                            placeholder-text: "输入法测试";
+                            text <=> root.test-input-text;
+                        }
+
+                        if root.test-input-text != "" : Button {
+                            height: root.control-height;
+                            text: "清空";
+                            clicked => { root.test-input-text = ""; }
+                        }
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            height: 1px;
+            background: root.subtle-border;
+        }
+
+        // 主体区域
+        HorizontalLayout {
+            vertical-stretch: 1;
+            spacing: 0px;
+
+            // 左侧导航栏
+            Rectangle {
+                width: 180px;
+                background: Palette.alternate-background;
+
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 6px;
+                    alignment: start;
+
+                    NavItem {
+                        label: "通用";
+                        active: root.active-tab == 0;
+                        clicked => { root.active-tab = 0; }
+                    }
+
+                    NavItem {
+                        label: "快捷键";
+                        active: root.active-tab == 1;
+                        clicked => { root.active-tab = 1; }
+                    }
+                }
+            }
+
+            Rectangle {
+                width: 1px;
+                background: root.subtle-border;
+            }
+
+            // 右侧内容区
+            Rectangle {
+                horizontal-stretch: 1;
+                background: Palette.background;
+
+                // TAB 0: 通用
+                if root.active-tab == 0 : ScrollView {
+                    VerticalBox {
+                        padding: 16px;
+                        spacing: 14px;
+                        alignment: start;
+
+                        Text {
+                            text: "通用设置";
+                            font-size: 15px;
+                            font-weight: 700;
+                        }
+
+                        // 目录
+                        GroupBox {
+                            title: "目录";
+
+                            VerticalBox {
+                                spacing: 10px;
+
+                                HorizontalLayout {
+                                    height: root.control-height;
+                                    spacing: 12px;
+                                    Text {
+                                        text: "配置来源：";
+                                        width: 110px;
+                                        vertical-alignment: center;
+                                    }
+                                    ComboBox {
+                                        width: 240px;
+                                        height: root.control-height;
+                                        model: root.preset-labels;
+                                        current-index <=> root.selected-preset-index;
+                                        selected(_) => {
+                                            root.preset-selected(root.selected-preset-index);
+                                        }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    height: root.control-height;
+                                    spacing: 8px;
+                                    Text {
+                                        text: "配置目录：";
+                                        width: 114px;
+                                        vertical-alignment: center;
+                                    }
+                                    LineEdit {
+                                        horizontal-stretch: 1;
+                                        height: root.control-height;
+                                        read-only: !root.is-custom-dir;
+                                        placeholder-text: "请输入或选择目录路径";
+                                        text <=> root.dir-input;
+                                    }
+                                    if root.is-custom-dir : Button {
+                                        height: root.control-height;
+                                        text: "浏览";
+                                        clicked => { root.browse-directory-clicked(); }
+                                    }
+                                    Button {
+                                        height: root.control-height;
+                                        text: "保存并重载";
+                                        primary: true;
+                                        clicked => { root.apply-directory-clicked(); }
+                                    }
+                                }
+                            }
+                        }
+
+                        // 方案
+                        GroupBox {
+                            title: "方案";
+
+                            VerticalBox {
+                                spacing: 10px;
+
+                                HorizontalLayout {
+                                    height: root.control-height;
+                                    spacing: 12px;
+                                    Text {
+                                        text: "当前方案：";
+                                        width: 220px;
+                                        vertical-alignment: center;
+                                    }
+                                    ComboBox {
+                                        width: 240px;
+                                        height: root.control-height;
+                                        model: root.schema-options;
+                                        current-index <=> root.active-schema-index;
+                                        selected(_) => { root.active-schema-changed(root.active-schema-index); }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    height: root.control-height;
+                                    spacing: 12px;
+                                    Text {
+                                        text: "每页候选词个数：";
+                                        width: 220px;
+                                        vertical-alignment: center;
+                                    }
+                                    SpinBox {
+                                        width: 110px;
+                                        height: root.control-height;
+                                        minimum: 1;
+                                        maximum: 10;
+                                        value <=> root.page-size;
+                                        edited(v) => { root.page-size-changed(v); }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    height: root.control-height;
+                                    spacing: 12px;
+                                    Text {
+                                        text: "方案选单快捷键：";
+                                        width: 220px;
+                                        vertical-alignment: center;
+                                    }
+                                    KeyCaptureButton {
+                                        width: 240px;
+                                        value: root.switcher-hotkey;
+                                        capturing <=> root.capturing-switcher-hotkey;
+                                        key-captured(t, c, s, a, m) => {
+                                            root.switcher-hotkey-captured(t, c, s, a, m);
+                                        }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    height: root.control-height;
+                                    spacing: 12px;
+                                    Text {
+                                        text: "数字后标点直出：";
+                                        width: 220px;
+                                        vertical-alignment: center;
+                                    }
+                                    BinaryRadio {
+                                        label-a: "开启";
+                                        label-b: "关闭";
+                                        selected-b: !root.opt-digit-separator-ascii;
+                                        changed(off) => { root.opt-digit-separator-ascii-changed(!off); }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    height: root.control-height;
+                                    spacing: 12px;
+                                    Text {
+                                        text: "候选词拼音提示：";
+                                        width: 220px;
+                                        vertical-alignment: center;
+                                    }
+                                    BinaryRadio {
+                                        label-a: "显示";
+                                        label-b: "关闭";
+                                        selected-b: !root.opt-spelling-hints;
+                                        changed(off) => { root.opt-spelling-hints-changed(!off); }
+                                    }
+                                }
+                            }
+                        }
+
+                        // 修饰键
+                        GroupBox {
+                            title: "修饰键";
+
+                            VerticalBox {
+                                spacing: 10px;
+
+                                HorizontalLayout {
+                                    height: root.control-height;
+                                    spacing: 12px;
+                                    Text {
+                                        text: "Caps Lock 保持传统大写锁定：";
+                                        width: 220px;
+                                        vertical-alignment: center;
+                                    }
+                                    Switch {
+                                        checked <=> root.good-old-caps-lock;
+                                        toggled => { root.good-old-caps-toggled(root.good-old-caps-lock); }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    height: root.control-height;
+                                    spacing: 12px;
+                                    Text {
+                                        text: "Caps Lock 行为：";
+                                        width: 220px;
+                                        vertical-alignment: center;
+                                    }
+                                    ComboBox {
+                                        width: 240px;
+                                        height: root.control-height;
+                                        model: root.caps-lock-options;
+                                        current-index <=> root.caps-lock-index;
+                                        selected(_) => { root.caps-lock-changed(root.caps-lock-index); }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    height: root.control-height;
+                                    spacing: 12px;
+                                    Text {
+                                        text: "左 Shift：";
+                                        width: 220px;
+                                        vertical-alignment: center;
+                                    }
+                                    ComboBox {
+                                        width: 240px;
+                                        height: root.control-height;
+                                        model: root.modifier-options;
+                                        current-index <=> root.shift-l-index;
+                                        selected(_) => { root.shift-l-changed(root.shift-l-index); }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    height: root.control-height;
+                                    spacing: 12px;
+                                    Text {
+                                        text: "右 Shift：";
+                                        width: 220px;
+                                        vertical-alignment: center;
+                                    }
+                                    ComboBox {
+                                        width: 240px;
+                                        height: root.control-height;
+                                        model: root.modifier-options;
+                                        current-index <=> root.shift-r-index;
+                                        selected(_) => { root.shift-r-changed(root.shift-r-index); }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    height: root.control-height;
+                                    spacing: 12px;
+                                    Text {
+                                        text: "左 Ctrl：";
+                                        width: 220px;
+                                        vertical-alignment: center;
+                                    }
+                                    ComboBox {
+                                        width: 240px;
+                                        height: root.control-height;
+                                        model: root.modifier-options;
+                                        current-index <=> root.control-l-index;
+                                        selected(_) => { root.control-l-changed(root.control-l-index); }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    height: root.control-height;
+                                    spacing: 12px;
+                                    Text {
+                                        text: "右 Ctrl：";
+                                        width: 220px;
+                                        vertical-alignment: center;
+                                    }
+                                    ComboBox {
+                                        width: 240px;
+                                        height: root.control-height;
+                                        model: root.modifier-options;
+                                        current-index <=> root.control-r-index;
+                                        selected(_) => { root.control-r-changed(root.control-r-index); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // TAB 1: 快捷键
+                if root.active-tab == 1 : VerticalBox {
+                    padding: 16px;
+                    spacing: 14px;
+
+                    Text {
+                        text: "快捷键绑定";
+                        font-size: 15px;
+                        font-weight: 700;
+                        vertical-stretch: 0;
+                    }
+
+                    // 紧凑型添加自定义快捷键表单
+                    GroupBox {
+                        title: "添加自定义快捷键";
+                        vertical-stretch: 0;
+
+                        HorizontalLayout {
+                            height: root.control-height;
+                            spacing: 8px;
+
+                            ComboBox {
+                                width: 130px;
+                                height: root.control-height;
+                                model: root.when-options;
+                                current-index <=> root.new-binding-when-index;
+                            }
+
+                            KeyCaptureButton {
+                                horizontal-stretch: 1;
+                                min-width: 140px;
+                                value: root.new-binding-accept;
+                                capturing <=> root.capturing-key;
+                                key-captured(t, c, s, a, m) => {
+                                    root.key-captured(t, c, s, a, m);
+                                }
+                            }
+
+                            ComboBox {
+                                width: 105px;
+                                height: root.control-height;
+                                model: root.action-kind-options;
+                                current-index <=> root.new-binding-action-kind-index;
+                                selected(_) => {
+                                    root.action-kind-changed(root.new-binding-action-kind-index);
+                                }
+                            }
+
+                            ComboBox {
+                                horizontal-stretch: 1;
+                                min-width: 140px;
+                                height: root.control-height;
+                                model: root.target-value-options;
+                                current-index <=> root.new-binding-target-index;
+                            }
+
+                            Button {
+                                height: root.control-height;
+                                text: "添加";
+                                primary: true;
+                                clicked => { root.add-custom-binding(); }
+                            }
+                        }
+                    }
+
+                    // 已添加规则列表
+                    ListView {
+                        vertical-stretch: 1;
+
+                        for rule[idx] in root.key-bindings : Rectangle {
+                            height: 48px;
+                            background: transparent;
+
+                            HorizontalLayout {
+                                x: 0px;
+                                y: 0px;
+                                width: parent.width;
+                                height: parent.height - 1px;
+                                padding-left: 6px;
+                                padding-right: 6px;
+                                spacing: 10px;
+
+                                Text {
+                                    text: rule.when_label;
+                                    width: 115px;
+                                    font-size: 12px;
+                                    opacity: 0.75;
+                                    vertical-alignment: center;
+                                }
+
+                                Text {
+                                    text: rule.accept;
+                                    width: 170px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                }
+
+                                Text {
+                                    text: "→";
+                                    width: 24px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+
+                                Text {
+                                    text: rule.action_label;
+                                    horizontal-stretch: 1;
+                                    vertical-alignment: center;
+                                }
+
+                                VerticalLayout {
+                                    alignment: center;
+
+                                    Button {
+                                        height: root.control-height;
+                                        text: "删除";
+                                        clicked => { root.remove-binding(idx); }
+                                    }
+                                }
+                            }
+
+                            if idx + 1 < root.key-bindings.length : Rectangle {
+                                x: 6px;
+                                y: parent.height - 1px;
+                                width: parent.width - 12px;
+                                height: 1px;
+                                background: root.subtle-border;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 底部操作栏
+        Rectangle {
+            height: 1px;
+            background: root.subtle-border;
+        }
+
+        Rectangle {
+            height: 52px;
+            background: Palette.alternate-background;
+
+            HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 16px;
+                spacing: 8px;
+                alignment: end;
+
+                VerticalLayout {
+                    alignment: center;
+                    Button {
+                        height: root.control-height;
+                        text: "重新加载";
+                        clicked => { root.reload-clicked(); }
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    Button {
+                        height: root.control-height;
+                        text: "保存";
+                        enabled: root.has-unsaved-changes;
+                        clicked => { root.save-clicked(); }
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    Button {
+                        height: root.control-height;
+                        text: "保存并部署";
+                        primary: true;
+                        clicked => { root.save-and-deploy-clicked(); }
+                    }
+                }
+            }
+        }
+    }
+}
