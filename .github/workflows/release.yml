@@ -250,6 +250,10 @@ jobs:
       contents: write
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - uses: actions/download-artifact@v4
         with:
           pattern: release-*
@@ -263,23 +267,19 @@ jobs:
           sha256sum ./* > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Generate release notes
+        run: |
+          set -euo pipefail
+          python3 packaging/generate-release-notes.py \
+            --tag "${{ github.ref_name }}" \
+            --repo "${{ github.repository }}" \
+            --changelog CHANGELOG.md \
+            --output release-notes.md
+          cat release-notes.md
+
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
+          generate_release_notes: false
           files: release-assets/*
-          body: |
-            ## 裘钟 · Rime Desktop ${{ github.ref_name }}
-
-            ### 下载说明
-
-            - **Linux (`x86_64` / `aarch64`)**
-              - Debian / Ubuntu / Deepin：`rime-desktop_*_amd64.deb` / `arm64.deb`
-              - Fedora / RHEL / openSUSE：`rime-desktop-*-1.x86_64.rpm` / `aarch64.rpm`
-              - 通用免安装压缩包：`rime-desktop-${{ github.ref_name }}-linux-*.tar.gz`（内含 `install.sh`）
-            - **Windows (`x86_64` / `aarch64`)**
-              - 绿色便携版：`rime-desktop-${{ github.ref_name }}-windows-*.zip`，解压运行 `rime-desktop.exe`
-            - **macOS (`x86_64` Intel / `aarch64` Apple Silicon)**
-              - 磁盘镜像：`rime-desktop-${{ github.ref_name }}-macos-*.dmg`，拖入「应用程序」即可
-              - 注：安装包暂未进行 Apple 官方公证，首次打开若提示无法验证开发者，请在终端执行：
-                `xattr -dr com.apple.quarantine "/Applications/RimeDesktop.app"`
+          body_path: release-notes.md
