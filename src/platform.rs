@@ -34,10 +34,26 @@ pub struct RimeProfile {
     pub exists: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct NetworkSettings {
+    #[serde(default)]
+    pub mirror_prefix: String,
+    #[serde(default)]
+    pub proxy_url: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SavedAppConfig {
     pub frontend: FrontendKind,
     pub user_dir: PathBuf,
+    #[serde(default)]
+    pub network: NetworkSettings,
+}
+
+pub fn cache_root_dir() -> PathBuf {
+    dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("rime-desktop")
 }
 
 fn app_config_path() -> Option<PathBuf> {

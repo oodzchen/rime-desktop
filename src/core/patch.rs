@@ -234,6 +234,145 @@ pub fn save_yaml_with_backup(
     Ok(backup_path)
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum RecipePatchOp {
+    /// Directly writes/merges key-value entries under `patch:` (e.g. `grammar`, `translator/contextual_suggestions`).
+    SetKey { key: String, value: Value },
+    /// Appends a single item to a list (corresponding to `<path>/@next` or `<path>/+`).
+    AppendListItem { path: String, item: Value },
+    /// Appends multiple items to a list (corresponding to `patch/+: { key: [..] }` or `key/+: [..]`).
+    AppendListItems { path: String, items: Vec<Value> },
+}
+
+fn append_unique_items(seq: &mut Vec<Value>, items: &[Value]) {
+    for item in items {
+        if !seq.contains(item) {
+            seq.push(item.clone());
+        }
+    }
+}
+
+fn apply_append_list_items(patch_map: &mut Mapping, raw_path: &str, items: &[Value]) {
+    let base_path = raw_path
+        .strip_suffix("/@next")
+        .or_else(|| raw_path.strip_suffix("/+"))
+        .unwrap_or(raw_path);
+
+    let base_key = Value::String(base_path.to_string());
+    if let Some(Value::Sequence(existing_seq)) = patch_map.get_mut(&base_key) {
+        append_unique_items(existing_seq, items);
+        return;
+    }
+
+    let append_key = Value::String(format!("{base_path}/+"));
+    let mut seq = patch_map
+        .get(&append_key)
+        .and_then(Value::as_sequence)
+        .cloned()
+        .unwrap_or_default();
+    append_unique_items(&mut seq, items);
+    patch_map.insert(append_key, Value::Sequence(seq));
+}
+
+/// Applies `plum` recipe `patch_files` operations non-destructively onto an existing
+/// `*.custom.yaml` file while preserving all unmanaged top-level and `patch:` keys.
+pub fn apply_recipe_patch_yaml(existing_raw: Option<&str>, ops: &[RecipePatchOp]) -> String {
+    let mut root_map = existing_raw
+        .and_then(|s| serde_yaml_ng::from_str::<Value>(s).ok())
+        .and_then(|v| v.as_mapping().cloned())
+        .unwrap_or_default();
+
+    let mut patch_map = root_map
+        .get(Value::String("patch".into()))
+        .and_then(Value::as_mapping)
+        .cloned()
+        .unwrap_or_default();
+
+    for op in ops {
+        match op {
+            RecipePatchOp::SetKey { key, value } => {
+                if key == "schema_list" {
+                    if let Some(new_seq) = value.as_sequence() {
+                        let schema_key = Value::String("schema_list".into());
+                        if let Some(Value::Sequence(existing_seq)) = patch_map.get_mut(&schema_key)
+                        {
+                            append_unique_items(existing_seq, new_seq);
+                        } else {
+                            patch_map.insert(schema_key, Value::Sequence(new_seq.clone()));
+                        }
+                        continue;
+                    }
+                }
+                if let Some(base_path) = key.strip_suffix("/+") {
+                    if let Some(new_seq) = value.as_sequence() {
+                        apply_append_list_items(&mut patch_map, base_path, new_seq);
+                        continue;
+                    }
+                }
+                patch_map.insert(Value::String(key.clone()), value.clone());
+            }
+            RecipePatchOp::AppendListItem { path, item } => {
+                apply_append_list_items(&mut patch_map, path, std::slice::from_ref(item));
+            }
+            RecipePatchOp::AppendListItems { path, items } => {
+                apply_append_list_items(&mut patch_map, path, items);
+            }
+        }
+    }
+
+    root_map.insert(Value::String("patch".into()), Value::Mapping(patch_map));
+
+    let body = serde_yaml_ng::to_string(&Value::Mapping(root_map))
+        .unwrap_or_else(|_| "patch: {}\n".to_string());
+    format!("# Managed by Rime Desktop (unmanaged keys are preserved)\n{body}")
+}
+
+/// Updates `patch/schema_list` in `default.custom.yaml` to the given valid schema IDs
+/// while preserving all other unmanaged keys, creating a timestamped backup first.
+pub fn save_sanitized_schema_list(
+    user_dir: &Path,
+    valid_schemas: &[String],
+) -> Result<(), String> {
+    let custom_path = user_dir.join("default.custom.yaml");
+    let existing_raw = fs::read_to_string(&custom_path).ok();
+
+    let mut root_map = existing_raw
+        .as_deref()
+        .and_then(|s| serde_yaml_ng::from_str::<Value>(s).ok())
+        .and_then(|v| v.as_mapping().cloned())
+        .unwrap_or_default();
+
+    let mut patch_map = root_map
+        .get(Value::String("patch".into()))
+        .and_then(Value::as_mapping)
+        .cloned()
+        .unwrap_or_default();
+
+    patch_map.remove(Value::String("schema_list".into()));
+    patch_map.remove(Value::String("schema_list/+".into()));
+
+    let schema_seq: Vec<Value> = valid_schemas
+        .iter()
+        .map(|id| {
+            let mut m = Mapping::new();
+            m.insert(Value::String("schema".into()), Value::String(id.clone()));
+            Value::Mapping(m)
+        })
+        .collect();
+    patch_map.insert(Value::String("schema_list".into()), Value::Sequence(schema_seq));
+    root_map.insert(Value::String("patch".into()), Value::Mapping(patch_map));
+
+    let body = serde_yaml_ng::to_string(&Value::Mapping(root_map))
+        .unwrap_or_else(|_| "patch: {}\n".to_string());
+    let rendered = format!("# Managed by Rime Desktop (unmanaged keys are preserved)\n{body}");
+
+    if existing_raw.as_deref().unwrap_or("").trim() == rendered.trim() {
+        return Ok(());
+    }
+    save_yaml_with_backup(user_dir, "default.custom.yaml", &rendered)?;
+    Ok(())
+}
+
 pub fn save_custom_yaml(
     user_dir: &Path,
     new_content: &str,
@@ -332,5 +471,65 @@ patch:
         assert!(!out.contains("switches/@"));
         assert!(out.contains("translator/spelling_hints: 0"));
         assert!(out.contains("translator/always_show_comments: false"));
+    }
+
+    #[test]
+    fn recipe_patch_preserves_existing_and_appends_deduped_lists() {
+        let existing = r#"
+custom_top_note: keep_me
+patch:
+  menu/page_size: 7
+  schema_list:
+    - schema: luna_pinyin_simp
+"#;
+        let mut schema_entry = Mapping::new();
+        schema_entry.insert(Value::String("schema".into()), Value::String("rime_ice".into()));
+
+        let mut dup_entry = Mapping::new();
+        dup_entry.insert(
+            Value::String("schema".into()),
+            Value::String("luna_pinyin_simp".into()),
+        );
+
+        let mut grammar_map = Mapping::new();
+        grammar_map.insert(
+            Value::String("language".into()),
+            Value::String("wanxiang-lts-zh-hans".into()),
+        );
+
+        let ops = vec![
+            RecipePatchOp::AppendListItem {
+                path: "schema_list/@next".into(),
+                item: Value::Mapping(dup_entry),
+            },
+            RecipePatchOp::AppendListItem {
+                path: "schema_list/@next".into(),
+                item: Value::Mapping(schema_entry),
+            },
+            RecipePatchOp::SetKey {
+                key: "grammar".into(),
+                value: Value::Mapping(grammar_map),
+            },
+            RecipePatchOp::AppendListItem {
+                path: "key_binder/bindings/@next".into(),
+                item: Value::String("dummy_binding".into()),
+            },
+        ];
+
+        let rendered = apply_recipe_patch_yaml(Some(existing), &ops);
+        let parsed: Value = serde_yaml_ng::from_str(&rendered).unwrap();
+        assert_eq!(parsed["custom_top_note"].as_str(), Some("keep_me"));
+        let patch = parsed["patch"].as_mapping().unwrap();
+        assert_eq!(patch["menu/page_size"].as_i64(), Some(7));
+        let schemas = patch["schema_list"].as_sequence().unwrap();
+        assert_eq!(schemas.len(), 2);
+        assert_eq!(schemas[0]["schema"].as_str(), Some("luna_pinyin_simp"));
+        assert_eq!(schemas[1]["schema"].as_str(), Some("rime_ice"));
+        assert_eq!(
+            patch["grammar"]["language"].as_str(),
+            Some("wanxiang-lts-zh-hans")
+        );
+        let bindings = patch["key_binder/bindings/+"].as_sequence().unwrap();
+        assert_eq!(bindings, &vec![Value::String("dummy_binding".into())]);
     }
 }

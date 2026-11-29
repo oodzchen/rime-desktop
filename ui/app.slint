@@ -17,6 +17,18 @@ export struct KeyBindingRow {
     action_label: string,
 }
 
+export struct PackageItemRow {
+    id: string,
+    name: string,
+    repo: string,
+    category: string,
+    description: string,
+    installed: bool,
+    can_uninstall: bool,
+    status_label: string,
+    has_update: bool,
+}
+
 component NavItem inherits Rectangle {
     in property <string> label;
     in property <bool> active: false;
@@ -193,7 +205,7 @@ export component MainWindow inherits Window {
     // Gate state: false on first launch until a Rime directory is confirmed and saved.
     in-out property <bool> directory-configured: false;
 
-    // Navigation: 0 = 通用, 1 = 快捷键
+    // Navigation: 0 = 通用, 1 = 快捷键, 2 = 方案库
     in-out property <int> active-tab: 0;
 
     // Directory selector
@@ -259,6 +271,28 @@ export component MainWindow inherits Window {
     in-out property <int> new-binding-action-kind-index: 0;
     in-out property <int> new-binding-target-index: 0;
 
+    // 方案库（配置包管理）
+    in property <[PackageItemRow]> package-items: [];
+    in-out property <int> package-filter: 0;
+    in property <int> installed-package-count: 0;
+    in-out property <string> custom-recipe-input: "";
+    in-out property <string> custom-recipe-error: "";
+    in-out property <bool> show-network-dialog: false;
+    in-out property <bool> show-custom-recipe-dialog: false;
+    in property <[string]> mirror-preset-options: [
+        "直连（无镜像）",
+        "ghfast.top",
+        "gh-proxy.com",
+        "自定义",
+    ];
+    in-out property <int> mirror-preset-index: 0;
+    in-out property <string> mirror-prefix-input: "";
+    in-out property <string> proxy-url-input: "";
+    in property <bool> pkg-busy: false;
+    in property <float> pkg-progress: 0.0;
+    in property <string> pkg-status-text: "";
+    in property <bool> pkg-status-is-error: false;
+
     // Callbacks
     callback preset-selected(int);
     callback browse-directory-clicked();
@@ -284,6 +318,19 @@ export component MainWindow inherits Window {
     callback action-kind-changed(int);
     callback add-custom-binding();
     callback remove-binding(int);
+
+    callback package-filter-changed(int);
+    callback install-custom-recipe();
+    callback install-package(string);
+    callback update-package(string);
+    callback uninstall-package(string);
+    callback check-package-updates();
+    callback cancel-package-task();
+    callback open-network-dialog();
+    callback dismiss-pkg-status();
+    callback mirror-preset-selected(int);
+    callback save-network-settings();
+    callback poll-package-events();
 
     // ============================================================
     // 首次启动：无边框无底色居中目录选择表单
@@ -457,6 +504,12 @@ export component MainWindow inherits Window {
                         label: "快捷键";
                         active: root.active-tab == 1;
                         clicked => { root.active-tab = 1; }
+                    }
+
+                    NavItem {
+                        label: "方案库";
+                        active: root.active-tab == 2;
+                        clicked => { root.active-tab = 2; }
                     }
                 }
             }
@@ -875,6 +928,250 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
+
+                // TAB 2: 方案库
+                if root.active-tab == 2 : VerticalBox {
+                    padding: 16px;
+                    spacing: 10px;
+
+                    // 顶部单行工具栏：筛选切换 + 弹窗入口 + 检查更新
+                    HorizontalLayout {
+                        height: root.control-height;
+                        spacing: 8px;
+                        vertical-stretch: 0;
+
+                        Button {
+                            height: root.control-height;
+                            text: "全部推荐";
+                            primary: root.package-filter == 0;
+                            clicked => { root.package-filter-changed(0); }
+                        }
+
+                        Button {
+                            height: root.control-height;
+                            text: "已安装 (" + root.installed-package-count + ")";
+                            primary: root.package-filter == 1;
+                            clicked => { root.package-filter-changed(1); }
+                        }
+
+                        Rectangle {
+                            horizontal-stretch: 1;
+                        }
+
+                        Button {
+                            height: root.control-height;
+                            text: "自定义配方";
+                            enabled: !root.pkg-busy;
+                            clicked => {
+                                root.custom-recipe-error = "";
+                                root.show-custom-recipe-dialog = true;
+                            }
+                        }
+
+                        Button {
+                            height: root.control-height;
+                            text: "网络设置";
+                            clicked => { root.open-network-dialog(); }
+                        }
+
+                        Button {
+                            height: root.control-height;
+                            text: "检查更新";
+                            enabled: !root.pkg-busy;
+                            clicked => { root.check-package-updates(); }
+                        }
+                    }
+
+                    // 任务进度与状态提示条
+                    if root.pkg-busy || root.pkg-status-text != "" : Rectangle {
+                        vertical-stretch: 0;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: root.pkg-status-is-error ? #e05252 : root.subtle-border;
+                        background: Palette.alternate-background;
+
+                        VerticalBox {
+                            padding: 10px;
+                            spacing: 8px;
+
+                            HorizontalLayout {
+                                spacing: 8px;
+
+                                Text {
+                                    text: root.pkg-status-text;
+                                    color: root.pkg-status-is-error ? #e05252 : Palette.foreground;
+                                    font-size: 12px;
+                                    wrap: word-wrap;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                }
+
+                                if root.pkg-busy : Button {
+                                    height: 28px;
+                                    text: "取消";
+                                    clicked => { root.cancel-package-task(); }
+                                }
+
+                                if !root.pkg-busy : Button {
+                                    height: 28px;
+                                    text: "关闭";
+                                    clicked => { root.dismiss-pkg-status(); }
+                                }
+                            }
+
+                            if root.pkg-busy : Rectangle {
+                                height: 6px;
+                                border-radius: 3px;
+                                background: root.subtle-border;
+                                clip: true;
+
+                                Rectangle {
+                                    x: 0px;
+                                    y: 0px;
+                                    height: parent.height;
+                                    width: root.pkg-progress >= 0.0
+                                        ? parent.width * Math.min(1.0, root.pkg-progress)
+                                        : parent.width * 0.35;
+                                    border-radius: 3px;
+                                    background: Palette.accent-background;
+                                }
+                            }
+                        }
+                    }
+
+                    // 空状态提示
+                    if root.package-items.length == 0 : Rectangle {
+                        vertical-stretch: 1;
+
+                        Text {
+                            text: root.package-filter == 1
+                                ? "当前配置目录中未检测到已安装的配置包"
+                                : "暂无可显示的配置包";
+                            opacity: 0.65;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    // 配置包列表
+                    if root.package-items.length > 0 : ListView {
+                        vertical-stretch: 1;
+
+                        for pkg[idx] in root.package-items : Rectangle {
+                            height: 68px;
+                            background: transparent;
+
+                            HorizontalLayout {
+                                x: 0px;
+                                y: 0px;
+                                width: parent.width;
+                                height: parent.height - 1px;
+                                padding-left: 6px;
+                                padding-right: 6px;
+                                spacing: 12px;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    alignment: center;
+                                    spacing: 4px;
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: start;
+
+                                        Text {
+                                            text: pkg.name;
+                                            font-weight: 700;
+                                            vertical-alignment: center;
+                                        }
+
+                                        Rectangle {
+                                            height: 20px;
+                                            width: cat-label.preferred-width + 12px;
+                                            border-radius: 4px;
+                                            border-width: 1px;
+                                            border-color: root.subtle-border;
+                                            background: Palette.alternate-background;
+
+                                            cat-label := Text {
+                                                text: pkg.category;
+                                                font-size: 11px;
+                                                opacity: 0.85;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+
+                                        if pkg.installed : Rectangle {
+                                            height: 20px;
+                                            width: status-badge.preferred-width + 12px;
+                                            border-radius: 4px;
+                                            border-width: 1px;
+                                            border-color: pkg.has_update ? Palette.accent-background : root.subtle-border;
+                                            background: pkg.has_update ? Palette.accent-background : Palette.alternate-background;
+
+                                            status-badge := Text {
+                                                text: pkg.status_label;
+                                                font-size: 11px;
+                                                font-weight: 600;
+                                                color: pkg.has_update ? Palette.accent-foreground : Palette.foreground;
+                                                opacity: pkg.has_update ? 1.0 : 0.9;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+
+                                    Text {
+                                        text: pkg.repo + " · " + pkg.description;
+                                        font-size: 12px;
+                                        opacity: 0.72;
+                                        overflow: elide;
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    alignment: center;
+
+                                    HorizontalLayout {
+                                        spacing: 6px;
+
+                                        if !pkg.installed : Button {
+                                            height: root.control-height;
+                                            text: "安装";
+                                            primary: true;
+                                            enabled: !root.pkg-busy;
+                                            clicked => { root.install-package(pkg.id); }
+                                        }
+
+                                        if pkg.installed : Button {
+                                            height: root.control-height;
+                                            text: pkg.has_update ? "更新" : "重新安装";
+                                            primary: pkg.has_update;
+                                            enabled: !root.pkg-busy;
+                                            clicked => { root.update-package(pkg.id); }
+                                        }
+
+                                        if pkg.installed && pkg.can_uninstall : Button {
+                                            height: root.control-height;
+                                            text: "卸载";
+                                            enabled: !root.pkg-busy;
+                                            clicked => { root.uninstall-package(pkg.id); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if idx + 1 < root.package-items.length : Rectangle {
+                                x: 6px;
+                                y: parent.height - 1px;
+                                width: parent.width - 12px;
+                                height: 1px;
+                                background: root.subtle-border;
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -920,6 +1217,206 @@ export component MainWindow inherits Window {
                         text: "保存并部署";
                         primary: true;
                         clicked => { root.save-and-deploy-clicked(); }
+                    }
+                }
+            }
+        }
+    }
+
+    // ============================================================
+    // 二级弹窗：镜像与代理设置
+    // ============================================================
+    if root.show-network-dialog : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        background: #00000066;
+
+        TouchArea {
+            clicked => { root.show-network-dialog = false; }
+        }
+
+        VerticalLayout {
+            alignment: center;
+
+            HorizontalLayout {
+                alignment: center;
+
+                Rectangle {
+                    width: 520px;
+                    border-radius: 10px;
+                    border-width: 1px;
+                    border-color: root.subtle-border;
+                    background: Palette.background;
+                    drop-shadow-blur: 24px;
+                    drop-shadow-color: #00000044;
+
+                    TouchArea {}
+
+                    VerticalBox {
+                        padding: 20px;
+                        spacing: 14px;
+
+                        Text {
+                            text: "镜像与代理设置";
+                            font-size: 16px;
+                            font-weight: 700;
+                        }
+
+                        VerticalLayout {
+                            spacing: 6px;
+                            Text {
+                                text: "GitHub 镜像加速：";
+                                font-size: 13px;
+                                font-weight: 600;
+                            }
+                            HorizontalLayout {
+                                height: root.control-height;
+                                spacing: 8px;
+
+                                ComboBox {
+                                    width: 160px;
+                                    height: root.control-height;
+                                    model: root.mirror-preset-options;
+                                    current-index <=> root.mirror-preset-index;
+                                    selected(_) => {
+                                        root.mirror-preset-selected(root.mirror-preset-index);
+                                    }
+                                }
+
+                                LineEdit {
+                                    horizontal-stretch: 1;
+                                    height: root.control-height;
+                                    placeholder-text: "镜像前缀 URL，例如 https://ghfast.top/";
+                                    text <=> root.mirror-prefix-input;
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            spacing: 6px;
+                            Text {
+                                text: "HTTP / SOCKS 代理：";
+                                font-size: 13px;
+                                font-weight: 600;
+                            }
+                            LineEdit {
+                                height: root.control-height;
+                                placeholder-text: "留空则使用系统环境变量，如 http://127.0.0.1:7890";
+                                text <=> root.proxy-url-input;
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: end;
+                            padding-top: 4px;
+
+                            Button {
+                                height: root.control-height;
+                                text: "取消";
+                                clicked => { root.show-network-dialog = false; }
+                            }
+
+                            Button {
+                                height: root.control-height;
+                                text: "保存设置";
+                                primary: true;
+                                clicked => { root.save-network-settings(); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ============================================================
+    // 二级弹窗：安装自定义配方（plum 兼容）
+    // ============================================================
+    if root.show-custom-recipe-dialog : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        background: #00000066;
+
+        TouchArea {
+            clicked => { root.show-custom-recipe-dialog = false; }
+        }
+
+        VerticalLayout {
+            alignment: center;
+
+            HorizontalLayout {
+                alignment: center;
+
+                Rectangle {
+                    width: 520px;
+                    border-radius: 10px;
+                    border-width: 1px;
+                    border-color: root.subtle-border;
+                    background: Palette.background;
+                    drop-shadow-blur: 24px;
+                    drop-shadow-color: #00000044;
+
+                    TouchArea {}
+
+                    VerticalBox {
+                        padding: 20px;
+                        spacing: 14px;
+
+                        Text {
+                            text: "安装自定义配方（plum 兼容）";
+                            font-size: 16px;
+                            font-weight: 700;
+                        }
+
+                        Text {
+                            text: "支持格式：owner/repo、owner/repo@分支、owner/repo:配方路径:参数=值、GitHub 仓库链接，或官方配方简称（如 luna-pinyin、double-pinyin、wubi）。";
+                            font-size: 12px;
+                            opacity: 0.75;
+                            wrap: word-wrap;
+                        }
+
+                        LineEdit {
+                            height: root.control-height;
+                            placeholder-text: "例如 iDvel/rime-ice:others/recipes/config:schema=double_pinyin_flypy";
+                            text <=> root.custom-recipe-input;
+                            accepted => {
+                                if (!root.pkg-busy) {
+                                    root.install-custom-recipe();
+                                }
+                            }
+                        }
+
+                        if root.custom-recipe-error != "" : Text {
+                            text: root.custom-recipe-error;
+                            font-size: 12px;
+                            color: #e05252;
+                            wrap: word-wrap;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: end;
+                            padding-top: 4px;
+
+                            Button {
+                                height: root.control-height;
+                                text: "取消";
+                                clicked => { root.show-custom-recipe-dialog = false; }
+                            }
+
+                            Button {
+                                height: root.control-height;
+                                text: "开始安装";
+                                primary: true;
+                                enabled: !root.pkg-busy;
+                                clicked => { root.install-custom-recipe(); }
+                            }
+                        }
                     }
                 }
             }

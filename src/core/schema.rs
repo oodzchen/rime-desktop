@@ -53,7 +53,7 @@ fn strip_parentheses(input: &str) -> String {
     out.trim().to_string()
 }
 
-fn is_auxiliary_schema(schema_id: &str) -> bool {
+pub fn is_auxiliary_schema(schema_id: &str) -> bool {
     let lower = schema_id.to_lowercase();
     lower == "melt_eng"
         || lower == "radical_pinyin"
@@ -62,6 +62,18 @@ fn is_auxiliary_schema(schema_id: &str) -> bool {
         || lower.contains("phrase")
         || lower.contains("reverse")
         || lower.ends_with("_english")
+}
+
+/// Returns `true` if `<schema_id>.schema.yaml` exists in `user_dir` or any `shared_dirs`.
+pub fn schema_file_exists(user_dir: &Path, shared_dirs: &[PathBuf], schema_id: &str) -> bool {
+    if schema_id.is_empty() {
+        return false;
+    }
+    let fname = format!("{schema_id}.schema.yaml");
+    if user_dir.join(&fname).is_file() {
+        return true;
+    }
+    shared_dirs.iter().any(|dir| dir.join(&fname).is_file())
 }
 
 /// Scans `*.schema.yaml` in `user_dir` and `shared_dirs` (user dir takes precedence),
@@ -76,15 +88,6 @@ pub fn scan_schemas(
     scan_dir(user_dir, true, &mut found);
     for shared in shared_dirs {
         scan_dir(shared, false, &mut found);
-    }
-
-    // Ensure any schema currently referenced in user config is still represented.
-    for id in preferred_ids {
-        found.entry(id.clone()).or_insert_with(|| SchemaEntry {
-            schema_id: id.clone(),
-            display_name: known_schema_name(id).unwrap_or(id).to_string(),
-            is_user: true,
-        });
     }
 
     let preferred_rank: HashMap<&str, usize> = preferred_ids
@@ -227,4 +230,42 @@ fn parse_schema_header(raw: &str) -> Option<(String, Option<String>)> {
         .and_then(Value::as_str)
         .map(|s| s.trim().to_string());
     Some((id, name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ignores_missing_preferred_ghost_schemas_and_keeps_real_ones_ordered() {
+        let tmp = std::env::temp_dir().join("rime_desktop_schema_filter_test");
+        let _ = fs::remove_dir_all(&tmp);
+        let user_dir = tmp.join("user");
+        let shared_dir = tmp.join("shared");
+        fs::create_dir_all(&user_dir).unwrap();
+        fs::create_dir_all(&shared_dir).unwrap();
+
+        fs::write(
+            shared_dir.join("stroke.schema.yaml"),
+            "schema:\n  schema_id: stroke\n  name: 五笔画\n",
+        )
+        .unwrap();
+        fs::write(
+            user_dir.join("double_pinyin_flypy.schema.yaml"),
+            "schema:\n  schema_id: double_pinyin_flypy\n  name: 小鹤双拼\n",
+        )
+        .unwrap();
+
+        let preferred = vec![
+            "luna_pinyin".to_string(),
+            "bopomofo".to_string(),
+            "stroke".to_string(),
+        ];
+        let scanned = scan_schemas(&user_dir, &[shared_dir.clone()], &preferred);
+        let ids: Vec<&str> = scanned.iter().map(|s| s.schema_id.as_str()).collect();
+        assert_eq!(ids, vec!["stroke", "double_pinyin_flypy"]);
+        assert!(!schema_file_exists(&user_dir, &[shared_dir], "luna_pinyin"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

@@ -6,27 +6,56 @@ use crate::core::config::{
     KeyBindingRule, RimeConfigState, ASCII_SWITCH_ACTIONS, CAPS_LOCK_ACTIONS,
     KEY_BINDER_ACTION_KINDS, KEY_BINDER_WHEN,
 };
+use crate::core::packages::fetcher::{CancelToken, PackageError, ProgressPhase};
+use crate::core::packages::manifest::{load_manifest, InstalledPackage};
+use crate::core::packages::registry::{
+    builtin_catalog, detect_local_package_ids, parse_custom_spec, source_from_spec, CatalogEntry,
+};
+use crate::core::packages::transaction::{InstallOutcome, UninstallOutcome};
+use crate::core::packages::PackageManager;
 use crate::core::patch::{
     render_custom_yaml, render_schema_spelling_hints_yaml, save_custom_yaml,
     save_previously_selected_schema, save_yaml_with_backup,
 };
-use crate::core::schema::{scan_schemas, SchemaEntry};
+use crate::core::schema::{scan_schemas, schema_file_exists, SchemaEntry};
 use crate::platform::{
     deploy_profile, detect_cjk_font_family, detect_profiles, expand_user_path,
     load_saved_app_config, query_active_schema_runtime, resolve_profile_for_dir, save_app_config,
-    select_active_schema_after_deploy, FrontendKind, RimeProfile, SavedAppConfig,
+    select_active_schema_after_deploy, FrontendKind, NetworkSettings, RimeProfile, SavedAppConfig,
 };
 use slint::platform::Key;
 use slint::{ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 slint::include_modules!();
 
 struct PersistResult {
     profile: RimeProfile,
     schema_override: Option<String>,
+}
+
+enum PackageWorkerEvent {
+    Progress {
+        text: String,
+        fraction: f32,
+    },
+    InstallFinished {
+        pkg_name: String,
+        result: Result<InstallOutcome, PackageError>,
+        deploy_msg: Option<String>,
+    },
+    UninstallFinished {
+        pkg_name: String,
+        result: Result<UninstallOutcome, String>,
+        deploy_msg: Option<String>,
+    },
+    UpdatesChecked {
+        result: Result<HashMap<String, String>, PackageError>,
+    },
 }
 
 struct AppState {
@@ -37,15 +66,27 @@ struct AppState {
     initial_active_schema: String,
     initial_spelling_hints: bool,
     existing_custom_raw: Option<String>,
+    network: NetworkSettings,
+    catalog: Vec<CatalogEntry>,
+    installed_packages: Vec<InstalledPackage>,
+    locally_detected_packages: HashSet<String>,
+    remote_versions: HashMap<String, String>,
+    package_filter: i32,
+    active_cancel_token: Option<CancelToken>,
 }
 
 impl AppState {
     fn new(force_setup: bool) -> Self {
         let detected_profiles = detect_profiles();
+        let saved_cfg = load_saved_app_config();
+        let network = saved_cfg
+            .as_ref()
+            .map(|c| c.network.clone())
+            .unwrap_or_default();
         let active_profile = if force_setup {
             None
         } else {
-            load_saved_app_config().and_then(|saved| {
+            saved_cfg.and_then(|saved| {
                 if saved.user_dir.is_dir() {
                     let mut prof = resolve_profile_for_dir(saved.user_dir, &detected_profiles);
                     prof.frontend = saved.frontend;
@@ -64,6 +105,13 @@ impl AppState {
             initial_active_schema: String::new(),
             initial_spelling_hints: true,
             existing_custom_raw: None,
+            network,
+            catalog: builtin_catalog(),
+            installed_packages: Vec::new(),
+            locally_detected_packages: HashSet::new(),
+            remote_versions: HashMap::new(),
+            package_filter: 0,
+            active_cancel_token: None,
         };
 
         if state.active_profile.is_some() {
@@ -97,6 +145,15 @@ impl AppState {
             }
         }
         self.discovered_schemas = scan_schemas(&profile.user_dir, &profile.shared_dirs, &preferred);
+        if !self.config.active_schema.is_empty()
+            && !schema_file_exists(
+                &profile.user_dir,
+                &profile.shared_dirs,
+                &self.config.active_schema,
+            )
+        {
+            self.config.active_schema.clear();
+        }
         if self.config.active_schema.is_empty() {
             if let Some(first) = self.discovered_schemas.first() {
                 self.config.active_schema = first.schema_id.clone();
@@ -109,6 +166,11 @@ impl AppState {
         }
         self.initial_active_schema = self.config.active_schema.clone();
         self.initial_spelling_hints = self.config.show_spelling_hints;
+        self.installed_packages = load_manifest(&profile.user_dir)
+            .map(|m| m.packages)
+            .unwrap_or_default();
+        self.locally_detected_packages =
+            detect_local_package_ids(&profile.user_dir, &self.catalog);
     }
 
     fn rendered_yaml(&self) -> String {
@@ -158,6 +220,26 @@ impl AppState {
         let active_schema = self.config.active_schema.clone();
         let schema_changed = active_schema != self.initial_active_schema;
         let hints_changed = self.config.show_spelling_hints != self.initial_spelling_hints;
+
+        if self
+            .config
+            .schema_list
+            .iter()
+            .any(|id| !schema_file_exists(&profile.user_dir, &profile.shared_dirs, id))
+        {
+            self.config
+                .schema_list
+                .retain(|id| schema_file_exists(&profile.user_dir, &profile.shared_dirs, id));
+            if !active_schema.is_empty()
+                && schema_file_exists(&profile.user_dir, &profile.shared_dirs, &active_schema)
+                && !self.config.schema_list.contains(&active_schema)
+            {
+                self.config.schema_list.insert(0, active_schema.clone());
+            }
+            if !self.config.schema_list.is_empty() {
+                self.config.schema_modified = true;
+            }
+        }
 
         let content = self.rendered_yaml();
         let default_changed =
@@ -431,6 +513,258 @@ fn sync_all_widgets(ui: &MainWindow, st: &AppState) {
     ui.set_control_r_index(find_option_index(ASCII_SWITCH_ACTIONS, &st.config.control_r));
 
     sync_bindings_and_dirty(ui, st);
+    sync_packages_ui(ui, st);
+}
+
+fn mirror_preset_index_for(prefix: &str) -> i32 {
+    match prefix.trim().trim_end_matches('/') {
+        "" => 0,
+        "https://ghfast.top" => 1,
+        "https://gh-proxy.com" => 2,
+        _ => 3,
+    }
+}
+
+fn sync_packages_ui(ui: &MainWindow, st: &AppState) {
+    let installed_map: HashMap<&str, &InstalledPackage> = st
+        .installed_packages
+        .iter()
+        .map(|p| (p.id.as_str(), p))
+        .collect();
+
+    let mut rows: Vec<PackageItemRow> = Vec::new();
+    let mut seen_ids = HashSet::new();
+    let mut installed_union_ids: HashSet<&str> = HashSet::new();
+
+    for pkg in &st.installed_packages {
+        installed_union_ids.insert(pkg.id.as_str());
+    }
+    for local_id in &st.locally_detected_packages {
+        installed_union_ids.insert(local_id.as_str());
+    }
+
+    for entry in &st.catalog {
+        seen_ids.insert(entry.id.as_str());
+        let inst = installed_map.get(entry.id.as_str()).copied();
+        let managed = inst.is_some();
+        let local_detected = st.locally_detected_packages.contains(&entry.id);
+        let installed = managed || local_detected;
+        if st.package_filter == 1 && !installed {
+            continue;
+        }
+        let remote_ver = st
+            .remote_versions
+            .get(&entry.id)
+            .cloned()
+            .unwrap_or_default();
+        let has_update = match (inst, remote_ver.is_empty()) {
+            (Some(pkg), false) => pkg.version != remote_ver,
+            _ => false,
+        };
+        let status_label = if let Some(pkg) = inst {
+            if has_update {
+                format!("已安装 {} · 有新版本 {}", pkg.version, remote_ver)
+            } else {
+                format!("已安装 {} ({} 文件)", pkg.version, pkg.files.len())
+            }
+        } else if local_detected {
+            "已安装（本地）".to_string()
+        } else {
+            String::new()
+        };
+        rows.push(PackageItemRow {
+            id: entry.id.clone().into(),
+            name: entry.name.clone().into(),
+            repo: entry.source.repo().into(),
+            category: entry.category.clone().into(),
+            description: entry.description.clone().into(),
+            installed,
+            can_uninstall: managed && !entry.is_base_distribution,
+            status_label: status_label.into(),
+            has_update,
+        });
+    }
+
+    // Also include custom installed packages not in the built-in catalog.
+    for pkg in &st.installed_packages {
+        if seen_ids.contains(pkg.id.as_str()) {
+            continue;
+        }
+        let remote_ver = st
+            .remote_versions
+            .get(&pkg.id)
+            .cloned()
+            .unwrap_or_default();
+        let has_update = !remote_ver.is_empty() && pkg.version != remote_ver;
+        let status_label = if has_update {
+            format!("已安装 {} · 有新版本 {}", pkg.version, remote_ver)
+        } else {
+            format!("已安装 {} ({} 文件)", pkg.version, pkg.files.len())
+        };
+        let repo_label = source_from_spec(&pkg.source_spec)
+            .map(|s| s.repo().to_string())
+            .unwrap_or_else(|_| pkg.id.clone());
+        rows.push(PackageItemRow {
+            id: pkg.id.clone().into(),
+            name: pkg.name.clone().into(),
+            repo: repo_label.into(),
+            category: "自定义配方".into(),
+            description: format!("来源标识：{}", pkg.source_spec).into(),
+            installed: true,
+            can_uninstall: true,
+            status_label: status_label.into(),
+            has_update,
+        });
+    }
+
+    ui.set_package_items(ModelRc::new(VecModel::from(rows)));
+    ui.set_installed_package_count(installed_union_ids.len() as i32);
+    ui.set_package_filter(st.package_filter);
+    ui.set_mirror_prefix_input(st.network.mirror_prefix.clone().into());
+    ui.set_mirror_preset_index(mirror_preset_index_for(&st.network.mirror_prefix));
+    ui.set_proxy_url_input(st.network.proxy_url.clone().into());
+}
+
+fn push_worker_event(
+    ui_weak: &slint::Weak<MainWindow>,
+    queue: &Arc<Mutex<VecDeque<PackageWorkerEvent>>>,
+    event: PackageWorkerEvent,
+) {
+    if let Ok(mut q) = queue.lock() {
+        q.push_back(event);
+    }
+    let handle = ui_weak.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(ui) = handle.upgrade() {
+            ui.invoke_poll_package_events();
+        }
+    });
+}
+
+fn format_bytes_short(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.0} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn spawn_install_task(
+    ui: &MainWindow,
+    state: &Rc<RefCell<AppState>>,
+    events: &Arc<Mutex<VecDeque<PackageWorkerEvent>>>,
+    entry: CatalogEntry,
+) {
+    let (profile, network) = {
+        let mut st = state.borrow_mut();
+        if st.active_cancel_token.is_some() {
+            return;
+        }
+        let Some(prof) = st.active_profile.clone() else {
+            ui.set_pkg_status_is_error(true);
+            ui.set_pkg_status_text("请先配置 Rime 用户目录".into());
+            return;
+        };
+        let token = CancelToken::new();
+        st.active_cancel_token = Some(token.clone());
+        let net = st.network.clone();
+        (prof, net)
+    };
+
+    let cancel = state
+        .borrow()
+        .active_cancel_token
+        .clone()
+        .unwrap_or_else(CancelToken::new);
+
+    ui.set_pkg_busy(true);
+    ui.set_pkg_progress(-1.0);
+    ui.set_pkg_status_is_error(false);
+    ui.set_pkg_status_text(format!("准备安装 {}...", entry.name).into());
+
+    let ui_weak = ui.as_weak();
+    let queue = events.clone();
+    std::thread::spawn(move || {
+        let pkg_name = entry.name.clone();
+        let res = match PackageManager::new(network) {
+            Ok(mgr) => mgr.install_or_update(
+                &profile.user_dir,
+                &profile.shared_dirs,
+                &entry,
+                &cancel,
+                &mut |upd| {
+                let (text, fraction) = match upd.phase {
+                    ProgressPhase::Downloading => {
+                        if let Some(total) = upd.total_bytes.filter(|&t| t > 0) {
+                            let frac = (upd.downloaded_bytes as f32 / total as f32).clamp(0.0, 1.0);
+                            (
+                                format!(
+                                    "{} ({} / {})",
+                                    upd.message,
+                                    format_bytes_short(upd.downloaded_bytes),
+                                    format_bytes_short(total)
+                                ),
+                                frac,
+                            )
+                        } else {
+                            (
+                                format!(
+                                    "{} ({})",
+                                    upd.message,
+                                    format_bytes_short(upd.downloaded_bytes)
+                                ),
+                                -1.0,
+                            )
+                        }
+                    }
+                    ProgressPhase::Extracting => {
+                        let frac = upd
+                            .total_bytes
+                            .filter(|&t| t > 0)
+                            .map(|t| (upd.downloaded_bytes as f32 / t as f32).clamp(0.0, 1.0))
+                            .unwrap_or(-1.0);
+                        (upd.message, frac)
+                    }
+                    _ => (upd.message, -1.0),
+                };
+                push_worker_event(
+                    &ui_weak,
+                    &queue,
+                    PackageWorkerEvent::Progress { text, fraction },
+                );
+            }),
+            Err(e) => Err(PackageError::Message(e)),
+        };
+
+        let deploy_msg = if res.is_ok() {
+            push_worker_event(
+                &ui_weak,
+                &queue,
+                PackageWorkerEvent::Progress {
+                    text: format!("正在重新部署以应用 {pkg_name}..."),
+                    fraction: 1.0,
+                },
+            );
+            Some(match deploy_profile(&profile) {
+                Ok(msg) => msg,
+                Err(err) => format!("文件已安装，但自动部署失败：{err}"),
+            })
+        } else {
+            None
+        };
+
+        push_worker_event(
+            &ui_weak,
+            &queue,
+            PackageWorkerEvent::InstallFinished {
+                pkg_name,
+                result: res,
+                deploy_msg,
+            },
+        );
+    });
 }
 
 fn sync_bindings_and_dirty(ui: &MainWindow, st: &AppState) {
@@ -452,12 +786,21 @@ fn run_inspect_cli() {
     let detected = detect_profiles();
     if let Some(first) = detected.first() {
         let cfg = load_effective_config(&first.user_dir, &first.shared_dirs);
+        let pkgs = load_manifest(&first.user_dir)
+            .map(|m| m.packages.len())
+            .unwrap_or(0);
+        let catalog = builtin_catalog();
+        let local_detected = detect_local_package_ids(&first.user_dir, &catalog);
         println!("当前方案: {}", cfg.active_schema);
         println!("每页候选数: {}", cfg.page_size);
         println!("方案选单快捷键: {}", cfg.primary_switcher_hotkey());
         println!(
             "数字后标点直出: {}, 候选词拼音提示: {}",
             cfg.digit_separator_ascii, cfg.show_spelling_hints
+        );
+        println!(
+            "方案库已纳管包: {pkgs}, 本地目录自动探测方案: {}",
+            local_detected.len()
         );
     }
 }
@@ -472,6 +815,8 @@ fn main() -> Result<(), slint::PlatformError> {
     let ui = MainWindow::new()?;
     ui.set_app_font_family(detect_cjk_font_family().into());
     let state = Rc::new(RefCell::new(AppState::new(force_setup)));
+    let pkg_events: Arc<Mutex<VecDeque<PackageWorkerEvent>>> =
+        Arc::new(Mutex::new(VecDeque::new()));
 
     {
         let st = state.borrow();
@@ -577,6 +922,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let saved = SavedAppConfig {
                 frontend: profile.frontend,
                 user_dir: profile.user_dir.clone(),
+                network: st.network.clone(),
             };
             if let Err(e) = save_app_config(&saved) {
                 ui.set_setup_error(e.into());
@@ -820,6 +1166,448 @@ fn main() -> Result<(), slint::PlatformError> {
             if (idx as usize) < st.config.extra_bindings.len() {
                 st.config.extra_bindings.remove(idx as usize);
                 sync_bindings_and_dirty(&ui, &st);
+            }
+        });
+    }
+
+    // 方案库 callbacks
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_package_filter_changed(move |filter| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let mut st = state.borrow_mut();
+            st.package_filter = filter;
+            sync_packages_ui(&ui, &st);
+        });
+    }
+
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_mirror_preset_selected(move |idx| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            match idx {
+                0 => ui.set_mirror_prefix_input(SharedString::default()),
+                1 => ui.set_mirror_prefix_input("https://ghfast.top/".into()),
+                2 => ui.set_mirror_prefix_input("https://gh-proxy.com/".into()),
+                _ => {}
+            }
+        });
+    }
+
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_open_network_dialog(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let st = state.borrow();
+            ui.set_mirror_prefix_input(st.network.mirror_prefix.clone().into());
+            ui.set_mirror_preset_index(mirror_preset_index_for(&st.network.mirror_prefix));
+            ui.set_proxy_url_input(st.network.proxy_url.clone().into());
+            ui.set_show_network_dialog(true);
+        });
+    }
+
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_dismiss_pkg_status(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            if !ui.get_pkg_busy() {
+                ui.set_pkg_status_text(SharedString::default());
+                ui.set_pkg_status_is_error(false);
+            }
+        });
+    }
+
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_save_network_settings(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let mut st = state.borrow_mut();
+            let mirror = ui.get_mirror_prefix_input().trim().to_string();
+            let proxy = ui.get_proxy_url_input().trim().to_string();
+            st.network = NetworkSettings {
+                mirror_prefix: mirror,
+                proxy_url: proxy,
+            };
+            if let Some(prof) = &st.active_profile {
+                let saved = SavedAppConfig {
+                    frontend: prof.frontend,
+                    user_dir: prof.user_dir.clone(),
+                    network: st.network.clone(),
+                };
+                match save_app_config(&saved) {
+                    Ok(()) => {
+                        ui.set_show_network_dialog(false);
+                        ui.set_pkg_status_is_error(false);
+                        ui.set_pkg_status_text("已保存网络镜像与代理设置。".into());
+                    }
+                    Err(e) => {
+                        ui.set_pkg_status_is_error(true);
+                        ui.set_pkg_status_text(e.into());
+                    }
+                }
+            } else {
+                ui.set_show_network_dialog(false);
+                ui.set_pkg_status_is_error(false);
+                ui.set_pkg_status_text("已在当前会话应用网络设置。".into());
+            }
+            sync_packages_ui(&ui, &st);
+        });
+    }
+
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        let events = pkg_events.clone();
+        ui.on_install_custom_recipe(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let raw = ui.get_custom_recipe_input().trim().to_string();
+            match parse_custom_spec(&raw) {
+                Ok(entry) => {
+                    ui.set_custom_recipe_error(SharedString::default());
+                    ui.set_show_custom_recipe_dialog(false);
+                    spawn_install_task(&ui, &state, &events, entry);
+                }
+                Err(e) => {
+                    ui.set_custom_recipe_error(e.into());
+                }
+            }
+        });
+    }
+
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        let events = pkg_events.clone();
+        ui.on_install_package(move |pkg_id| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let entry = {
+                let st = state.borrow();
+                st.catalog
+                    .iter()
+                    .find(|e| e.id == pkg_id.as_str())
+                    .cloned()
+            };
+            if let Some(entry) = entry {
+                spawn_install_task(&ui, &state, &events, entry);
+            }
+        });
+    }
+
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        let events = pkg_events.clone();
+        ui.on_update_package(move |pkg_id| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let entry_opt = {
+                let st = state.borrow();
+                st.catalog
+                    .iter()
+                    .find(|e| e.id == pkg_id.as_str())
+                    .cloned()
+                    .or_else(|| {
+                        st.installed_packages
+                            .iter()
+                            .find(|p| p.id == pkg_id.as_str())
+                            .and_then(|p| {
+                                source_from_spec(&p.source_spec).ok().map(|src| CatalogEntry {
+                                    id: p.id.clone(),
+                                    name: p.name.clone(),
+                                    category: "自定义配方".to_string(),
+                                    description: String::new(),
+                                    source: src,
+                                    detect_markers: &[],
+                                    dependencies: &[],
+                                    is_base_distribution: false,
+                                })
+                            })
+                    })
+            };
+            if let Some(entry) = entry_opt {
+                spawn_install_task(&ui, &state, &events, entry);
+            }
+        });
+    }
+
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        let events = pkg_events.clone();
+        ui.on_uninstall_package(move |pkg_id| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let (profile, network, pkg_name) = {
+                let mut st = state.borrow_mut();
+                if st.active_cancel_token.is_some() {
+                    return;
+                }
+                let Some(prof) = st.active_profile.clone() else {
+                    return;
+                };
+                let name = st
+                    .installed_packages
+                    .iter()
+                    .find(|p| p.id == pkg_id.as_str())
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| pkg_id.to_string());
+                st.active_cancel_token = Some(CancelToken::new());
+                (prof, st.network.clone(), name)
+            };
+
+            ui.set_pkg_busy(true);
+            ui.set_pkg_progress(-1.0);
+            ui.set_pkg_status_is_error(false);
+            ui.set_pkg_status_text(format!("正在安全卸载 {pkg_name}...").into());
+
+            let ui_handle = ui.as_weak();
+            let queue = events.clone();
+            let pkg_id_str = pkg_id.to_string();
+            std::thread::spawn(move || {
+                let res = PackageManager::new(network).and_then(|mgr| {
+                    mgr.uninstall(&profile.user_dir, &profile.shared_dirs, &pkg_id_str)
+                });
+                let deploy_msg = if res.is_ok() {
+                    Some(match deploy_profile(&profile) {
+                        Ok(msg) => msg,
+                        Err(err) => format!("文件已卸载，但自动部署失败：{err}"),
+                    })
+                } else {
+                    None
+                };
+                push_worker_event(
+                    &ui_handle,
+                    &queue,
+                    PackageWorkerEvent::UninstallFinished {
+                        pkg_name,
+                        result: res,
+                        deploy_msg,
+                    },
+                );
+            });
+        });
+    }
+
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        let events = pkg_events.clone();
+        ui.on_check_package_updates(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let (profile, network, cancel) = {
+                let mut st = state.borrow_mut();
+                if st.active_cancel_token.is_some() {
+                    return;
+                }
+                let Some(prof) = st.active_profile.clone() else {
+                    ui.set_pkg_status_is_error(true);
+                    ui.set_pkg_status_text("请先配置 Rime 用户目录".into());
+                    return;
+                };
+                if st.installed_packages.is_empty() {
+                    ui.set_pkg_status_is_error(false);
+                    if st.locally_detected_packages.is_empty() {
+                        ui.set_pkg_status_text("当前尚未安装任何可检查更新的配置包。".into());
+                    } else {
+                        ui.set_pkg_status_text(
+                            format!(
+                                "当前目录检测到 {} 个本地已安装方案，尚未通过方案库记录版本；点击「重新安装」可纳入版本与更新管理。",
+                                st.locally_detected_packages.len()
+                            )
+                            .into(),
+                        );
+                    }
+                    return;
+                }
+                let token = CancelToken::new();
+                st.active_cancel_token = Some(token.clone());
+                (prof, st.network.clone(), token)
+            };
+
+            ui.set_pkg_busy(true);
+            ui.set_pkg_progress(-1.0);
+            ui.set_pkg_status_is_error(false);
+            ui.set_pkg_status_text("正在检查已安装配置包的远端更新...".into());
+
+            let ui_handle = ui.as_weak();
+            let queue = events.clone();
+            std::thread::spawn(move || {
+                let res = match PackageManager::new(network) {
+                    Ok(mgr) => mgr.check_updates(&profile.user_dir, &cancel),
+                    Err(e) => Err(PackageError::Message(e)),
+                };
+                push_worker_event(
+                    &ui_handle,
+                    &queue,
+                    PackageWorkerEvent::UpdatesChecked { result: res },
+                );
+            });
+        });
+    }
+
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_cancel_package_task(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let st = state.borrow();
+            if let Some(token) = &st.active_cancel_token {
+                token.cancel();
+                ui.set_pkg_status_is_error(false);
+                ui.set_pkg_status_text("正在取消当前任务...".into());
+            }
+        });
+    }
+
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        let events = pkg_events.clone();
+        ui.on_poll_package_events(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let drained: Vec<PackageWorkerEvent> = match events.lock() {
+                Ok(mut q) => q.drain(..).collect(),
+                Err(_) => return,
+            };
+            for ev in drained {
+                match ev {
+                    PackageWorkerEvent::Progress { text, fraction } => {
+                        ui.set_pkg_status_is_error(false);
+                        ui.set_pkg_status_text(text.into());
+                        ui.set_pkg_progress(fraction);
+                    }
+                    PackageWorkerEvent::InstallFinished {
+                        pkg_name,
+                        result,
+                        deploy_msg,
+                    } => {
+                        let mut st = state.borrow_mut();
+                        st.active_cancel_token = None;
+                        ui.set_pkg_busy(false);
+                        ui.set_pkg_progress(0.0);
+                        match result {
+                            Ok(out) => {
+                                st.remote_versions.clear();
+                                st.reload_active_profile();
+                                sync_all_widgets(&ui, &st);
+                                ui.set_custom_recipe_input(SharedString::default());
+                                ui.set_pkg_status_is_error(false);
+                                let mut summary = format!(
+                                    "{pkg_name} 安装/更新完成（版本 {}）：新增 {} 个，更新 {} 个",
+                                    out.version, out.installed_count, out.updated_count
+                                );
+                                if !out.preserved_files.is_empty() {
+                                    summary.push_str(&format!(
+                                        "，保留用户修改文件 {} 个",
+                                        out.preserved_files.len()
+                                    ));
+                                }
+                                if !out.removed_orphans.is_empty() {
+                                    summary.push_str(&format!(
+                                        "，清理旧版冗余 {} 个",
+                                        out.removed_orphans.len()
+                                    ));
+                                }
+                                if let Some(msg) = deploy_msg {
+                                    summary.push_str(&format!("；{msg}"));
+                                }
+                                ui.set_pkg_status_text(summary.into());
+                            }
+                            Err(PackageError::Cancelled) => {
+                                ui.set_pkg_status_is_error(false);
+                                ui.set_pkg_status_text(format!("已取消安装 {pkg_name}。").into());
+                            }
+                            Err(PackageError::Message(err)) => {
+                                ui.set_pkg_status_is_error(true);
+                                ui.set_pkg_status_text(format!("安装 {pkg_name} 失败：{err}").into());
+                            }
+                        }
+                    }
+                    PackageWorkerEvent::UninstallFinished {
+                        pkg_name,
+                        result,
+                        deploy_msg,
+                    } => {
+                        let mut st = state.borrow_mut();
+                        st.active_cancel_token = None;
+                        ui.set_pkg_busy(false);
+                        ui.set_pkg_progress(0.0);
+                        match result {
+                            Ok(out) => {
+                                st.reload_active_profile();
+                                sync_all_widgets(&ui, &st);
+                                ui.set_pkg_status_is_error(false);
+                                let mut summary = format!(
+                                    "已卸载 {pkg_name}：移除 {} 个独占文件",
+                                    out.removed_count
+                                );
+                                if !out.preserved_files.is_empty() {
+                                    summary.push_str(&format!(
+                                        "，备份并保留 {} 个已修改文件",
+                                        out.preserved_files.len()
+                                    ));
+                                }
+                                if let Some(msg) = deploy_msg {
+                                    summary.push_str(&format!("；{msg}"));
+                                }
+                                ui.set_pkg_status_text(summary.into());
+                            }
+                            Err(err) => {
+                                ui.set_pkg_status_is_error(true);
+                                ui.set_pkg_status_text(format!("卸载 {pkg_name} 失败：{err}").into());
+                            }
+                        }
+                    }
+                    PackageWorkerEvent::UpdatesChecked { result } => {
+                        let mut st = state.borrow_mut();
+                        st.active_cancel_token = None;
+                        ui.set_pkg_busy(false);
+                        ui.set_pkg_progress(0.0);
+                        match result {
+                            Ok(map) => {
+                                let mut updates_found = 0usize;
+                                for pkg in &st.installed_packages {
+                                    if let Some(remote) = map.get(&pkg.id) {
+                                        if remote != &pkg.version {
+                                            updates_found += 1;
+                                        }
+                                    }
+                                }
+                                st.remote_versions = map;
+                                sync_packages_ui(&ui, &st);
+                                ui.set_pkg_status_is_error(false);
+                                if st.installed_packages.is_empty() {
+                                    if st.locally_detected_packages.is_empty() {
+                                        ui.set_pkg_status_text("当前尚未通过方案库安装任何配置包。".into());
+                                    } else {
+                                        ui.set_pkg_status_text(
+                                            format!(
+                                                "当前目录检测到 {} 个本地已安装方案，点击「重新安装」可纳入版本与更新管理。",
+                                                st.locally_detected_packages.len()
+                                            )
+                                            .into(),
+                                        );
+                                    }
+                                } else if updates_found > 0 {
+                                    ui.set_pkg_status_text(
+                                        format!("检查完成：发现 {updates_found} 个配置包有可用更新。").into(),
+                                    );
+                                } else {
+                                    ui.set_pkg_status_text("检查完成：所有已安装配置包均为最新版本。".into());
+                                }
+                            }
+                            Err(PackageError::Cancelled) => {
+                                ui.set_pkg_status_is_error(false);
+                                ui.set_pkg_status_text("已取消更新检查。".into());
+                            }
+                            Err(PackageError::Message(err)) => {
+                                ui.set_pkg_status_is_error(true);
+                                ui.set_pkg_status_text(format!("检查更新失败：{err}").into());
+                            }
+                        }
+                    }
+                }
             }
         });
     }
