@@ -1,0 +1,267 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "可选版本号（例如 0.6.0，留空则读取 Cargo.toml）"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux:
+    name: Linux (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            arch: aarch64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build and packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libfontconfig1-dev libxkbcommon-dev rpm dpkg
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-${{ matrix.arch }}
+
+      - name: Determine version
+        id: meta
+        run: |
+          set -euo pipefail
+          if [ -n "${{ github.event.inputs.version }}" ]; then
+            ver="${{ github.event.inputs.version }}"
+          elif [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            ver="${GITHUB_REF#refs/tags/v}"
+          else
+            ver="$(awk -F '"' '/^version *=/{print $2; exit}' Cargo.toml)"
+          fi
+          ver="${ver#v}"
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+
+      - name: Run unit tests
+        run: cargo test --locked --target "${{ matrix.target }}"
+
+      - name: Build release binary
+        run: cargo build --release --locked --target "${{ matrix.target }}"
+
+      - name: Package tar.gz, deb, and rpm
+        run: |
+          chmod +x packaging/package-linux.sh
+          packaging/package-linux.sh "target/${{ matrix.target }}/release/rime-desktop" "${{ steps.meta.outputs.version }}" "${{ matrix.arch }}" dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-${{ matrix.arch }}
+          path: dist/*
+
+  build-windows:
+    name: Windows (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            arch: x86_64
+          - runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            arch: aarch64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-${{ matrix.arch }}
+
+      - name: Determine version
+        id: meta
+        shell: pwsh
+        run: |
+          $ver = "${{ github.event.inputs.version }}"
+          if ([string]::IsNullOrWhiteSpace($ver) -and $env:GITHUB_REF -like "refs/tags/v*") {
+            $ver = $env:GITHUB_REF.Substring("refs/tags/v".Length)
+          }
+          if ([string]::IsNullOrWhiteSpace($ver)) {
+            $line = Get-Content Cargo.toml | Where-Object { $_ -match '^version\s*=\s*"([^"]+)"' } | Select-Object -First 1
+            if ($line -match '"([^"]+)"') { $ver = $Matches[1] }
+          }
+          $ver = $ver.TrimStart("v")
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Run unit tests
+        shell: pwsh
+        run: cargo test --locked --target "${{ matrix.target }}"
+
+      - name: Build release binary
+        shell: pwsh
+        run: cargo build --release --locked --target "${{ matrix.target }}"
+
+      - name: Package portable Windows archive
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $ver = "${{ steps.meta.outputs.version }}"
+          $zipPath = "dist/rime-desktop-v${ver}-windows-${{ matrix.arch }}.zip"
+          $stage = Join-Path $env:RUNNER_TEMP "win-pkg-${{ matrix.arch }}"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/rime-desktop.exe" "$stage/rime-desktop.exe"
+          Copy-Item "LICENSE" "$stage/LICENSE"
+          Copy-Item "README.md" "$stage/README.md"
+          Compress-Archive -Path "$stage/*" -DestinationPath $zipPath -Force
+          Get-Item $zipPath
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-${{ matrix.arch }}
+          path: dist/*
+
+  build-macos:
+    name: macOS (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            arch: x86_64
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            arch: aarch64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-${{ matrix.arch }}
+
+      - name: Determine version
+        id: meta
+        run: |
+          set -euo pipefail
+          if [ -n "${{ github.event.inputs.version }}" ]; then
+            ver="${{ github.event.inputs.version }}"
+          elif [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            ver="${GITHUB_REF#refs/tags/v}"
+          else
+            ver="$(awk -F '"' '/^version *=/{print $2; exit}' Cargo.toml)"
+          fi
+          ver="${ver#v}"
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+
+      - name: Run unit tests
+        run: cargo test --locked --target "${{ matrix.target }}"
+
+      - name: Build release binary
+        run: cargo build --release --locked --target "${{ matrix.target }}"
+
+      - name: Package .app and .dmg
+        run: |
+          chmod +x packaging/package-macos.sh
+          packaging/package-macos.sh "target/${{ matrix.target }}/release/rime-desktop" "${{ steps.meta.outputs.version }}" "${{ matrix.arch }}" dist
+
+      - name: Smoke test app bundle & capture screenshot
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          ver="${{ steps.meta.outputs.version }}"
+          dmg="dist/rime-desktop-v${ver}-macos-${{ matrix.arch }}.dmg"
+          mount_dir="$(mktemp -d)"
+          trap 'hdiutil detach "$mount_dir" >/dev/null 2>&1 || true; rm -rf "$mount_dir"' EXIT
+          hdiutil attach "$dmg" -mountpoint "$mount_dir" -nobrowse -readonly
+          app_bin="$mount_dir/RimeDesktop.app/Contents/MacOS/rime-desktop"
+          "$app_bin" --inspect || true
+          "$app_bin" >/tmp/macos-app.log 2>&1 &
+          app_pid=$!
+          sleep 4
+          if kill -0 "$app_pid" 2>/dev/null; then
+            echo "GUI process running (pid=$app_pid)"
+          fi
+          screencapture -x /tmp/macos-smoke.png || true
+          kill "$app_pid" >/dev/null 2>&1 || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: macos-smoke-${{ matrix.arch }}
+          if-no-files-found: ignore
+          path: |
+            /tmp/macos-smoke.png
+            /tmp/macos-app.log
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-${{ matrix.arch }}
+          path: dist/*.dmg
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-linux, build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum ./* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*
+          body: |
+            ## 裘钟 · Rime Desktop ${{ github.ref_name }}
+
+            ### 下载说明
+
+            - **Linux (`x86_64` / `aarch64`)**
+              - Debian / Ubuntu / Deepin：`rime-desktop_*_amd64.deb` / `arm64.deb`
+              - Fedora / RHEL / openSUSE：`rime-desktop-*-1.x86_64.rpm` / `aarch64.rpm`
+              - 通用免安装压缩包：`rime-desktop-${{ github.ref_name }}-linux-*.tar.gz`（内含 `install.sh`）
+            - **Windows (`x86_64` / `aarch64`)**
+              - 绿色便携版：`rime-desktop-${{ github.ref_name }}-windows-*.zip`，解压运行 `rime-desktop.exe`
+            - **macOS (`x86_64` Intel / `aarch64` Apple Silicon)**
+              - 磁盘镜像：`rime-desktop-${{ github.ref_name }}-macos-*.dmg`，拖入「应用程序」即可
+              - 注：安装包暂未进行 Apple 官方公证，首次打开若提示无法验证开发者，请在终端执行：
+                `xattr -dr com.apple.quarantine "/Applications/RimeDesktop.app"`

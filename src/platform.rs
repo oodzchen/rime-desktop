@@ -128,9 +128,11 @@ pub fn default_shared_dirs() -> Vec<PathBuf> {
     }
     #[cfg(target_os = "macos")]
     {
-        let path = PathBuf::from("/Library/Input Methods/Squirrel.app/Contents/SharedSupport");
-        if path.is_dir() {
-            dirs.push(path);
+        for app in squirrel_app_candidates() {
+            let path = app.join("Contents").join("SharedSupport");
+            if path.is_dir() {
+                dirs.push(path);
+            }
         }
     }
     #[cfg(target_os = "windows")]
@@ -271,11 +273,7 @@ pub fn deploy_profile(profile: &RimeProfile) -> Result<String, String> {
     match profile.frontend {
         FrontendKind::Fcitx5 => trigger_fcitx5_subconfig("deploy", "重新部署"),
         FrontendKind::IBus => trigger_ibus_deploy(&profile.user_dir, &profile.shared_dirs),
-        FrontendKind::Squirrel => trigger_command(
-            "/Library/Input Methods/Squirrel.app/Contents/MacOS/Squirrel",
-            &["--reload"],
-            "鼠须管重新部署",
-        ),
+        FrontendKind::Squirrel => trigger_squirrel("--reload", "鼠须管重新部署"),
         FrontendKind::Weasel => trigger_weasel("/deploy", "小狼毫重新部署"),
         FrontendKind::Custom => {
             Err("当前为自定义目录，请在对应输入法前端手动执行重新部署。".to_string())
@@ -438,11 +436,7 @@ fn fcitx5_set_ascii_mode(ascii: bool) {
 pub fn sync_profile(profile: &RimeProfile) -> Result<String, String> {
     match profile.frontend {
         FrontendKind::Fcitx5 => trigger_fcitx5_subconfig("sync", "用户资料同步"),
-        FrontendKind::Squirrel => trigger_command(
-            "/Library/Input Methods/Squirrel.app/Contents/MacOS/Squirrel",
-            &["--sync"],
-            "鼠须管同步",
-        ),
+        FrontendKind::Squirrel => trigger_squirrel("--sync", "鼠须管同步"),
         FrontendKind::Weasel => trigger_weasel("/sync", "小狼毫同步"),
         FrontendKind::IBus | FrontendKind::Custom => {
             Err("当前前端暂不支持直接触发同步操作。".to_string())
@@ -534,6 +528,32 @@ fn trigger_weasel(flag: &str, label: &str) -> Result<String, String> {
         }
     }
     trigger_command("WeaselDeployer.exe", &[flag], label)
+}
+
+#[cfg(target_os = "macos")]
+fn squirrel_app_candidates() -> Vec<PathBuf> {
+    let mut apps = vec![PathBuf::from("/Library/Input Methods/Squirrel.app")];
+    if let Some(home) = dirs::home_dir() {
+        apps.push(home.join("Library/Input Methods/Squirrel.app"));
+    }
+    apps
+}
+
+fn trigger_squirrel(flag: &str, label: &str) -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        for app in squirrel_app_candidates() {
+            let exe = app.join("Contents/MacOS/Squirrel");
+            if exe.is_file() {
+                return trigger_command(&exe.to_string_lossy(), &[flag], label);
+            }
+        }
+    }
+    trigger_command(
+        "/Library/Input Methods/Squirrel.app/Contents/MacOS/Squirrel",
+        &[flag],
+        label,
+    )
 }
 
 fn trigger_command(program: &str, args: &[&str], label: &str) -> Result<String, String> {

@@ -1,6 +1,6 @@
 [package]
 name = "rime-desktop"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2024"
 authors = ["Kholin"]
 description = "Lightweight cross-platform visual configuration manager for the Rime input method engine"
@@ -24,6 +24,9 @@ serde_json = "1"
 
 [build-dependencies]
 slint-build = "1.19"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
 
 [features]
 default = []
