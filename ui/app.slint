@@ -17,6 +17,12 @@ export struct KeyBindingRow {
     action_label: string,
 }
 
+export struct DownloadLinkRow {
+    name: string,
+    description: string,
+    url: string,
+}
+
 export struct PackageItemRow {
     id: string,
     name: string,
@@ -213,7 +219,7 @@ export component MainWindow inherits Window {
     title: "裘钟";
     icon: @image-url("../assets/icons/hicolor/256x256/apps/rime-desktop.png");
     in property <string> app-font-family: "";
-    in property <string> app-version: "v0.6.3";
+    in property <string> app-version: "v0.6.4";
     default-font-family: root.app-font-family;
     preferred-width: 960px;
     preferred-height: 680px;
@@ -234,7 +240,11 @@ export component MainWindow inherits Window {
     in-out property <int> selected-preset-index: 0;
     in property <bool> is-custom-dir: false;
     in-out property <string> dir-input: "";
-    in property <string> setup-error: "";
+    in-out property <string> setup-error: "";
+    in property <bool> has-detected-profiles: true;
+    in-out property <bool> setup-manual-mode: false;
+    in property <string> platform-name: "";
+    in property <[DownloadLinkRow]> rime-download-links: [];
 
     // Test input box
     in-out property <string> test-input-text: "";
@@ -343,6 +353,8 @@ export component MainWindow inherits Window {
     callback preset-selected(int);
     callback browse-directory-clicked();
     callback apply-directory-clicked();
+    callback open-download-url(string);
+    callback redetect-profiles-clicked();
     callback reload-clicked();
     callback save-and-deploy-clicked();
 
@@ -448,72 +460,195 @@ export component MainWindow inherits Window {
                         }
                     }
 
-                    Text {
-                        text: "指定 Rime 配置目录";
-                        font-size: 15px;
-                        font-weight: 600;
-                    }
+                    if !root.has-detected-profiles && !root.setup-manual-mode : VerticalLayout {
+                        spacing: 14px;
 
-                    VerticalLayout {
-                        spacing: 6px;
                         Text {
-                            text: "配置来源：";
-                            font-size: 13px;
+                            text: "未检测到 Rime 输入法";
+                            font-size: 15px;
                             font-weight: 600;
                         }
-                        ComboBox {
-                            height: root.control-height;
-                            model: root.preset-labels;
-                            current-index <=> root.selected-preset-index;
-                            selected(_) => {
-                                root.preset-selected(root.selected-preset-index);
-                            }
-                        }
-                    }
 
-                    VerticalLayout {
-                        spacing: 6px;
                         Text {
-                            text: "Rime 用户配置目录路径：";
+                            text: "未在当前 " + root.platform-name + " 系统中识别到已存在的 Rime 配置目录。请先下载并安装对应的 Rime 输入法（安装完成后启用一次输入法以生成配置目录），再回来重新检测或重新打开本应用进行配置。";
                             font-size: 13px;
-                            font-weight: 600;
+                            opacity: 0.78;
+                            wrap: word-wrap;
                         }
-                        HorizontalLayout {
-                            height: root.control-height;
+
+                        VerticalLayout {
                             spacing: 8px;
 
-                            LineEdit {
-                                horizontal-stretch: 1;
+                            for link in root.rime-download-links : Rectangle {
+                                border-radius: 6px;
+                                border-width: 1px;
+                                border-color: root.subtle-border;
+                                background: link-touch.has-hover ? Palette.alternate-background : transparent;
+
+                                link-touch := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.open-download-url(link.url); }
+                                }
+
+                                HorizontalLayout {
+                                    padding: 12px;
+                                    spacing: 12px;
+
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 4px;
+
+                                        Text {
+                                            text: link.name;
+                                            font-size: 13px;
+                                            font-weight: 600;
+                                        }
+
+                                        Text {
+                                            text: link.description;
+                                            font-size: 12px;
+                                            opacity: 0.72;
+                                            wrap: word-wrap;
+                                        }
+
+                                        Text {
+                                            text: link.url;
+                                            font-size: 12px;
+                                            color: Palette.color-scheme == ColorScheme.dark
+                                                ? (link-touch.has-hover ? #93c5fd : #60a5fa)
+                                                : (link-touch.has-hover ? #1d4ed8 : #2563eb);
+                                        }
+                                    }
+
+                                    Text {
+                                        text: "前往下载 ↗";
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        color: Palette.color-scheme == ColorScheme.dark
+                                            ? (link-touch.has-hover ? #93c5fd : #60a5fa)
+                                            : (link-touch.has-hover ? #1d4ed8 : #2563eb);
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+
+                        if root.setup-error != "" : Text {
+                            text: root.setup-error;
+                            font-size: 12px;
+                            color: #e05252;
+                            wrap: word-wrap;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            padding-top: 6px;
+
+                            Button {
                                 height: root.control-height;
-                                read-only: !root.is-custom-dir;
-                                placeholder-text: "请输入或选择目录路径";
-                                text <=> root.dir-input;
+                                text: "手动指定目录";
+                                clicked => {
+                                    root.setup-error = "";
+                                    root.setup-manual-mode = true;
+                                }
                             }
 
-                            if root.is-custom-dir : Button {
+                            Rectangle {
+                                horizontal-stretch: 1;
+                            }
+
+                            Button {
                                 height: root.control-height;
-                                text: "浏览";
-                                clicked => { root.browse-directory-clicked(); }
+                                text: "重新检测";
+                                primary: true;
+                                clicked => { root.redetect-profiles-clicked(); }
                             }
                         }
                     }
 
-                    if root.setup-error != "" : Text {
-                        text: root.setup-error;
-                        font-size: 12px;
-                        color: #e05252;
-                        wrap: word-wrap;
-                    }
+                    if root.has-detected-profiles || root.setup-manual-mode : VerticalLayout {
+                        spacing: 16px;
 
-                    HorizontalLayout {
-                        alignment: end;
-                        padding-top: 6px;
+                        Text {
+                            text: "指定 Rime 配置目录";
+                            font-size: 15px;
+                            font-weight: 600;
+                        }
 
-                        Button {
-                            height: root.control-height;
-                            text: "保存目录并进入设置";
-                            primary: true;
-                            clicked => { root.apply-directory-clicked(); }
+                        VerticalLayout {
+                            spacing: 6px;
+                            Text {
+                                text: "配置来源：";
+                                font-size: 13px;
+                                font-weight: 600;
+                            }
+                            ComboBox {
+                                height: root.control-height;
+                                model: root.preset-labels;
+                                current-index <=> root.selected-preset-index;
+                                selected(_) => {
+                                    root.preset-selected(root.selected-preset-index);
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            spacing: 6px;
+                            Text {
+                                text: "Rime 用户配置目录路径：";
+                                font-size: 13px;
+                                font-weight: 600;
+                            }
+                            HorizontalLayout {
+                                height: root.control-height;
+                                spacing: 8px;
+
+                                LineEdit {
+                                    horizontal-stretch: 1;
+                                    height: root.control-height;
+                                    read-only: !root.is-custom-dir;
+                                    placeholder-text: "请输入或选择目录路径";
+                                    text <=> root.dir-input;
+                                }
+
+                                if root.is-custom-dir : Button {
+                                    height: root.control-height;
+                                    text: "浏览";
+                                    clicked => { root.browse-directory-clicked(); }
+                                }
+                            }
+                        }
+
+                        if root.setup-error != "" : Text {
+                            text: root.setup-error;
+                            font-size: 12px;
+                            color: #e05252;
+                            wrap: word-wrap;
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            padding-top: 6px;
+
+                            if !root.has-detected-profiles : Button {
+                                height: root.control-height;
+                                text: "返回下载引导";
+                                clicked => {
+                                    root.setup-error = "";
+                                    root.setup-manual-mode = false;
+                                }
+                            }
+
+                            Rectangle {
+                                horizontal-stretch: 1;
+                            }
+
+                            Button {
+                                height: root.control-height;
+                                text: "保存目录并进入设置";
+                                primary: true;
+                                clicked => { root.apply-directory-clicked(); }
+                            }
                         }
                     }
                 }

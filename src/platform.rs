@@ -156,7 +156,99 @@ pub fn default_shared_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// Detects known Rime profiles for the current operating system.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RimeDownloadLink {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub url: &'static str,
+}
+
+pub fn platform_display_name() -> &'static str {
+    #[cfg(target_os = "linux")]
+    {
+        "Linux"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "macOS"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "Windows"
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        "当前系统"
+    }
+}
+
+pub fn platform_rime_download_links() -> Vec<RimeDownloadLink> {
+    #[cfg(target_os = "linux")]
+    {
+        vec![
+            RimeDownloadLink {
+                name: "Fcitx5-Rime（推荐）",
+                description: "通过发行版包管理器安装 fcitx5-rime，启用一次 Rime 输入法即可生成配置目录",
+                url: "https://fcitx-im.org/wiki/Rime",
+            },
+            RimeDownloadLink {
+                name: "IBus-Rime",
+                description: "适用于 GNOME / IBus 环境的 Rime 输入法前端",
+                url: "https://github.com/rime/ibus-rime",
+            },
+            RimeDownloadLink {
+                name: "Rime 官方下载页",
+                description: "查看各 Linux 发行版的 Rime 安装说明",
+                url: "https://rime.im/download/",
+            },
+        ]
+    }
+    #[cfg(target_os = "macos")]
+    {
+        vec![
+            RimeDownloadLink {
+                name: "鼠须管 (Squirrel) · Rime 官网下载",
+                description: "macOS 官方 Rime 输入法安装包",
+                url: "https://rime.im/download/",
+            },
+            RimeDownloadLink {
+                name: "鼠须管 (Squirrel) · GitHub Releases",
+                description: "获取最新版本安装包与发布说明",
+                url: "https://github.com/rime/squirrel/releases",
+            },
+        ]
+    }
+    #[cfg(target_os = "windows")]
+    {
+        vec![
+            RimeDownloadLink {
+                name: "小狼毫 (Weasel) · Rime 官网下载",
+                description: "Windows 官方 Rime 输入法安装包",
+                url: "https://rime.im/download/",
+            },
+            RimeDownloadLink {
+                name: "小狼毫 (Weasel) · GitHub Releases",
+                description: "获取最新版本安装包与发布说明",
+                url: "https://github.com/rime/weasel/releases",
+            },
+        ]
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        vec![RimeDownloadLink {
+            name: "Rime 官方下载页",
+            description: "前往中州韵官网了解各平台安装方式",
+            url: "https://rime.im/download/",
+        }]
+    }
+}
+
+/// Filters candidate Rime profiles, keeping only directories that actually exist on disk.
+fn filter_existing_profiles(candidates: Vec<RimeProfile>) -> Vec<RimeProfile> {
+    candidates.into_iter().filter(|p| p.exists).collect()
+}
+
+/// Detects existing Rime profiles for the current operating system.
 pub fn detect_profiles() -> Vec<RimeProfile> {
     let shared_dirs = default_shared_dirs();
     let mut profiles = Vec::new();
@@ -217,9 +309,7 @@ pub fn detect_profiles() -> Vec<RimeProfile> {
         }
     }
 
-    // Sort existing profiles first.
-    profiles.sort_by_key(|p| !p.exists);
-    profiles
+    filter_existing_profiles(profiles)
 }
 
 /// Expands leading `~` in user-typed paths.
@@ -611,4 +701,67 @@ pub fn open_file_in_default_editor(path: &Path) -> Result<(), String> {
 /// Open a web URL in the OS default browser without blocking the UI.
 pub fn open_url_in_browser(url: &str) -> Result<(), String> {
     open_with_os_default(std::ffi::OsStr::new(url), "在浏览器中打开")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filter_existing_profiles_drops_missing_directories() {
+        let candidates = vec![
+            RimeProfile {
+                frontend: FrontendKind::Fcitx5,
+                label: "Fcitx5".to_string(),
+                user_dir: PathBuf::from("/tmp/fcitx5-rime"),
+                shared_dirs: vec![],
+                exists: true,
+            },
+            RimeProfile {
+                frontend: FrontendKind::IBus,
+                label: "IBus".to_string(),
+                user_dir: PathBuf::from("/tmp/ibus-rime"),
+                shared_dirs: vec![],
+                exists: false,
+            },
+        ];
+
+        let filtered = filter_existing_profiles(candidates);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].frontend, FrontendKind::Fcitx5);
+    }
+
+    #[test]
+    fn filter_existing_profiles_returns_empty_when_none_exist() {
+        let candidates = vec![
+            RimeProfile {
+                frontend: FrontendKind::Fcitx5,
+                label: "Fcitx5".to_string(),
+                user_dir: PathBuf::from("/tmp/missing-fcitx5"),
+                shared_dirs: vec![],
+                exists: false,
+            },
+            RimeProfile {
+                frontend: FrontendKind::IBus,
+                label: "IBus".to_string(),
+                user_dir: PathBuf::from("/tmp/missing-ibus"),
+                shared_dirs: vec![],
+                exists: false,
+            },
+        ];
+
+        let filtered = filter_existing_profiles(candidates);
+        assert!(filtered.is_empty());
+    }
+
+    #[test]
+    fn platform_download_links_are_non_empty_https_urls() {
+        let links = platform_rime_download_links();
+        assert!(!links.is_empty());
+        assert!(!platform_display_name().is_empty());
+        for link in links {
+            assert!(!link.name.is_empty());
+            assert!(link.url.starts_with("https://"));
+        }
+    }
 }

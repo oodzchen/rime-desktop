@@ -29,8 +29,9 @@ use crate::core::schema::{scan_schemas, schema_file_exists, SchemaEntry};
 use crate::platform::{
     apply_schema_after_deploy, deploy_profile, detect_cjk_font_family, detect_profiles,
     expand_user_path, load_saved_app_config, open_file_in_default_editor, open_url_in_browser,
-    query_active_schema_runtime, resolve_profile_for_dir, save_app_config, FrontendKind,
-    NetworkSettings, RimeProfile, SavedAppConfig,
+    platform_display_name, platform_rime_download_links, query_active_schema_runtime,
+    resolve_profile_for_dir, save_app_config, FrontendKind, NetworkSettings, RimeProfile,
+    SavedAppConfig,
 };
 use slint::platform::Key;
 use slint::{Model, ModelRc, SharedString, VecModel};
@@ -833,6 +834,21 @@ fn format_rime_key(
     Some(parts.join("+"))
 }
 
+fn sync_detected_profiles_ui(ui: &MainWindow, st: &AppState) {
+    let mut labels: Vec<SharedString> = st
+        .detected_profiles
+        .iter()
+        .map(|p| p.label.clone().into())
+        .collect();
+    labels.push("自定义目录".into());
+    ui.set_preset_labels(ModelRc::new(VecModel::from(labels)));
+    let has_detected = !st.detected_profiles.is_empty();
+    ui.set_has_detected_profiles(has_detected);
+    if has_detected {
+        ui.set_setup_manual_mode(false);
+    }
+}
+
 fn sync_all_widgets(ui: &MainWindow, st: &AppState) {
     if let Some(profile) = &st.active_profile {
         let dir_str = profile.user_dir.to_string_lossy().to_string();
@@ -1247,16 +1263,53 @@ fn main() -> Result<(), slint::PlatformError> {
 
     {
         let st = state.borrow();
-        let mut labels: Vec<SharedString> = st
-            .detected_profiles
-            .iter()
-            .map(|p| p.label.clone().into())
+        let download_rows: Vec<DownloadLinkRow> = platform_rime_download_links()
+            .into_iter()
+            .map(|link| DownloadLinkRow {
+                name: link.name.into(),
+                description: link.description.into(),
+                url: link.url.into(),
+            })
             .collect();
-        labels.push("自定义目录".into());
-        ui.set_preset_labels(ModelRc::new(VecModel::from(labels)));
+        ui.set_platform_name(platform_display_name().into());
+        ui.set_rime_download_links(ModelRc::new(VecModel::from(download_rows)));
+        sync_detected_profiles_ui(&ui, &st);
         ui.set_advanced_fields(ModelRc::from(st.advanced_model.clone()));
         sync_target_dropdown(&ui, 0);
         sync_all_widgets(&ui, &st);
+    }
+
+    // Open platform Rime download URL in system browser
+    {
+        let ui_weak = ui.as_weak();
+        ui.on_open_download_url(move |url| {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            if let Err(err) = open_url_in_browser(url.as_str()) {
+                ui.set_setup_error(err.into());
+            } else {
+                ui.set_setup_error(SharedString::default());
+            }
+        });
+    }
+
+    // Re-scan local Rime directories on the onboarding screen
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_redetect_profiles_clicked(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let mut st = state.borrow_mut();
+            st.detected_profiles = detect_profiles();
+            sync_detected_profiles_ui(&ui, &st);
+            sync_all_widgets(&ui, &st);
+            if st.detected_profiles.is_empty() {
+                ui.set_setup_error(
+                    "仍未检测到 Rime 配置目录，请先安装并启用一次 Rime 输入法后再重试。".into(),
+                );
+            } else {
+                ui.set_setup_error(SharedString::default());
+            }
+        });
     }
 
     // Preset combobox selection
