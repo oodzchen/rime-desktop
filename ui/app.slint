@@ -210,7 +210,7 @@ component BinaryRadio inherits HorizontalLayout {
 }
 
 export component MainWindow inherits Window {
-    title: "裘钟 · Rime Desktop";
+    title: "裘钟";
     in property <string> app-font-family: "";
     in property <string> app-version: "v0.6.0";
     default-font-family: root.app-font-family;
@@ -583,6 +583,7 @@ export component MainWindow inherits Window {
                 VerticalLayout {
                     padding: 12px;
                     spacing: 6px;
+                    alignment: start;
 
                     NavItem {
                         label: "通用";
@@ -606,15 +607,6 @@ export component MainWindow inherits Window {
                         label: "高级";
                         active: root.active-tab == 3;
                         clicked => { root.active-tab = 3; }
-                    }
-
-                    Rectangle {
-                        vertical-stretch: 1;
-                    }
-
-                    Rectangle {
-                        height: 1px;
-                        background: root.subtle-border;
                     }
 
                     NavItem {
@@ -1709,8 +1701,8 @@ export component MainWindow inherits Window {
                         alignment: center;
 
                         VerticalBox {
-                            width: 520px;
-                            spacing: 18px;
+                            width: 460px;
+                            spacing: 22px;
 
                             VerticalLayout {
                                 spacing: 4px;
@@ -1737,112 +1729,106 @@ export component MainWindow inherits Window {
                                 }
                             }
 
-                            Rectangle {
-                                border-width: 1px;
-                                border-color: root.subtle-border;
-                                border-radius: 8px;
-                                background: Palette.alternate-background;
+                            VerticalLayout {
+                                padding-left: 24px;
+                                padding-right: 24px;
+                                spacing: 12px;
 
-                                VerticalLayout {
-                                    padding-left: 16px;
-                                    padding-right: 16px;
-                                    padding-top: 6px;
-                                    padding-bottom: 6px;
-                                    spacing: 0px;
+                                HorizontalLayout {
+                                    height: 26px;
+                                    spacing: 12px;
+                                    Text {
+                                        text: "版本";
+                                        width: 84px;
+                                        font-size: 13px;
+                                        font-weight: 600;
+                                        opacity: 0.72;
+                                        vertical-alignment: center;
+                                    }
+                                    Text {
+                                        text: root.app-version;
+                                        font-size: 13px;
+                                        vertical-alignment: center;
+                                    }
+                                }
 
-                                    HorizontalLayout {
-                                        height: 40px;
-                                        spacing: 12px;
-                                        Text {
-                                            text: "版本";
-                                            width: 84px;
-                                            font-size: 13px;
-                                            font-weight: 600;
-                                            opacity: 0.8;
-                                            vertical-alignment: center;
-                                        }
-                                        Text {
-                                            text: root.app-version;
-                                            font-size: 13px;
-                                            vertical-alignment: center;
-                                        }
+                                HorizontalLayout {
+                                    height: 26px;
+                                    spacing: 12px;
+                                    Text {
+                                        text: "作者";
+                                        width: 84px;
+                                        font-size: 13px;
+                                        font-weight: 600;
+                                        opacity: 0.72;
+                                        vertical-alignment: center;
+                                    }
+                                    Text {
+                                        text: "Kholin";
+                                        font-size: 13px;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    height: 26px;
+                                    spacing: 12px;
+                                    Text {
+                                        text: "开源协议";
+                                        width: 84px;
+                                        font-size: 13px;
+                                        font-weight: 600;
+                                        opacity: 0.72;
+                                        vertical-alignment: center;
+                                    }
+                                    Text {
+                                        text: "BSD 3-Clause License";
+                                        font-size: 13px;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    height: 28px;
+                                    spacing: 12px;
+                                    alignment: start;
+
+                                    Text {
+                                        text: "源码地址";
+                                        width: 84px;
+                                        font-size: 13px;
+                                        font-weight: 600;
+                                        opacity: 0.72;
+                                        vertical-alignment: center;
                                     }
 
-                                    Rectangle {
-                                        height: 1px;
-                                        background: root.subtle-border;
-                                    }
+                                    VerticalLayout {
+                                        alignment: center;
 
-                                    HorizontalLayout {
-                                        height: 40px;
-                                        spacing: 12px;
-                                        Text {
-                                            text: "作者";
-                                            width: 84px;
-                                            font-size: 13px;
-                                            font-weight: 600;
-                                            opacity: 0.8;
-                                            vertical-alignment: center;
-                                        }
-                                        Text {
-                                            text: "Kholin";
-                                            font-size: 13px;
-                                            vertical-alignment: center;
-                                        }
-                                    }
+                                        Rectangle {
+                                            width: repo-link-text.preferred-width;
+                                            height: repo-link-text.preferred-height + 2px;
 
-                                    Rectangle {
-                                        height: 1px;
-                                        background: root.subtle-border;
-                                    }
-
-                                    HorizontalLayout {
-                                        height: 40px;
-                                        spacing: 12px;
-                                        Text {
-                                            text: "开源协议";
-                                            width: 84px;
-                                            font-size: 13px;
-                                            font-weight: 600;
-                                            opacity: 0.8;
-                                            vertical-alignment: center;
-                                        }
-                                        Text {
-                                            text: "BSD 3-Clause License（与 Rime 保持一致）";
-                                            font-size: 13px;
-                                            vertical-alignment: center;
-                                        }
-                                    }
-
-                                    Rectangle {
-                                        height: 1px;
-                                        background: root.subtle-border;
-                                    }
-
-                                    HorizontalLayout {
-                                        height: 42px;
-                                        spacing: 12px;
-                                        Text {
-                                            text: "源码地址";
-                                            width: 84px;
-                                            font-size: 13px;
-                                            font-weight: 600;
-                                            opacity: 0.8;
-                                            vertical-alignment: center;
-                                        }
-                                        Text {
-                                            horizontal-stretch: 1;
-                                            text: "https://github.com/oodzchen/rime-desktop";
-                                            font-size: 13px;
-                                            vertical-alignment: center;
-                                            overflow: elide;
-                                        }
-                                        VerticalLayout {
-                                            alignment: center;
-                                            Button {
-                                                height: 28px;
-                                                text: "打开仓库";
+                                            repo-link-touch := TouchArea {
+                                                mouse-cursor: pointer;
                                                 clicked => { root.open-source-repo-clicked(); }
+                                            }
+
+                                            repo-link-text := Text {
+                                                y: 0px;
+                                                text: "https://github.com/oodzchen/rime-desktop";
+                                                font-size: 13px;
+                                                color: Palette.color-scheme == ColorScheme.dark
+                                                    ? (repo-link-touch.has-hover ? #93c5fd : #60a5fa)
+                                                    : (repo-link-touch.has-hover ? #1d4ed8 : #2563eb);
+                                            }
+
+                                            Rectangle {
+                                                y: repo-link-text.preferred-height;
+                                                width: parent.width;
+                                                height: 1px;
+                                                background: repo-link-text.color;
+                                                opacity: repo-link-touch.has-hover ? 1.0 : 0.65;
                                             }
                                         }
                                     }
