@@ -261,6 +261,18 @@ export component MainWindow inherits Window {
     in property <bool> has-sw-single-char: false;
     in-out property <bool> opt-sw-single-char: false;
 
+    // 通用 -> 外观与候选框（小狼毫 / 鼠须管 / IBus）
+    in property <bool> has-frontend-style: false;
+    in-out property <bool> style-horizontal: true;
+    in-out property <bool> style-inline-preedit: true;
+    in property <[string]> style-color-scheme-options: [];
+    in-out property <int> style-color-scheme-index: 0;
+    in property <bool> style-supports-font-point: false;
+    in-out property <int> style-font-point: 14;
+    in property <bool> style-is-weasel: false;
+    in-out property <bool> style-paging-on-scroll: true;
+    in-out property <bool> style-display-tray-icon: false;
+
     // 通用 -> 修饰键
     in-out property <bool> good-old-caps-lock: true;
     in property <[string]> caps-lock-options: [
@@ -344,6 +356,13 @@ export component MainWindow inherits Window {
     callback opt-sw-emoji-changed(bool);
     callback opt-sw-full-shape-changed(bool);
     callback opt-sw-single-char-changed(bool);
+
+    callback style-horizontal-changed(bool);
+    callback style-inline-preedit-changed(bool);
+    callback style-color-scheme-changed(int);
+    callback style-font-point-changed(int);
+    callback style-paging-on-scroll-changed(bool);
+    callback style-display-tray-icon-changed(bool);
 
     callback good-old-caps-toggled(bool);
     callback caps-lock-changed(int);
@@ -892,6 +911,120 @@ export component MainWindow inherits Window {
                                         label-b: "单字";
                                         selected-b: root.opt-sw-single-char;
                                         changed(v) => { root.opt-sw-single-char-changed(v); }
+                                    }
+                                }
+                            }
+                        }
+
+                        // 外观与候选框（小狼毫 / 鼠须管 / IBus）
+                        if root.has-frontend-style : GroupBox {
+                            title: "外观与候选框";
+
+                            VerticalBox {
+                                spacing: 10px;
+
+                                HorizontalLayout {
+                                    height: root.control-height;
+                                    spacing: 12px;
+                                    Text {
+                                        text: "候选词排列方向：";
+                                        width: 220px;
+                                        vertical-alignment: center;
+                                    }
+                                    BinaryRadio {
+                                        label-a: "横向排列";
+                                        label-b: "纵向排列";
+                                        selected-b: !root.style-horizontal;
+                                        changed(vertical) => { root.style-horizontal-changed(!vertical); }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    height: root.control-height;
+                                    spacing: 12px;
+                                    Text {
+                                        text: "行内编码预览：";
+                                        width: 220px;
+                                        vertical-alignment: center;
+                                    }
+                                    BinaryRadio {
+                                        label-a: "行内嵌入";
+                                        label-b: "独立候选框";
+                                        selected-b: !root.style-inline-preedit;
+                                        changed(standalone) => { root.style-inline-preedit-changed(!standalone); }
+                                    }
+                                }
+
+                                if root.style-color-scheme-options.length > 0 : HorizontalLayout {
+                                    height: root.control-height;
+                                    spacing: 12px;
+                                    Text {
+                                        text: "配色方案：";
+                                        width: 220px;
+                                        vertical-alignment: center;
+                                    }
+                                    ComboBox {
+                                        width: 240px;
+                                        height: root.control-height;
+                                        model: root.style-color-scheme-options;
+                                        current-index <=> root.style-color-scheme-index;
+                                        selected(_) => {
+                                            root.style-color-scheme-changed(root.style-color-scheme-index);
+                                        }
+                                    }
+                                }
+
+                                if root.style-supports-font-point : HorizontalLayout {
+                                    height: root.control-height;
+                                    spacing: 12px;
+                                    Text {
+                                        text: "候选词字号：";
+                                        width: 220px;
+                                        vertical-alignment: center;
+                                    }
+                                    SpinBox {
+                                        width: 110px;
+                                        height: root.control-height;
+                                        minimum: 6;
+                                        maximum: 72;
+                                        value <=> root.style-font-point;
+                                        edited(v) => { root.style-font-point-changed(v); }
+                                    }
+                                }
+
+                                if root.style-is-weasel : HorizontalLayout {
+                                    height: root.control-height;
+                                    spacing: 12px;
+                                    Text {
+                                        text: "候选框滚轮行为：";
+                                        width: 220px;
+                                        vertical-alignment: center;
+                                    }
+                                    BinaryRadio {
+                                        label-a: "滚动翻页";
+                                        label-b: "滚动选词";
+                                        selected-b: !root.style-paging-on-scroll;
+                                        changed(select_next) => {
+                                            root.style-paging-on-scroll-changed(!select_next);
+                                        }
+                                    }
+                                }
+
+                                if root.style-is-weasel : HorizontalLayout {
+                                    height: root.control-height;
+                                    spacing: 12px;
+                                    Text {
+                                        text: "显示独立托盘图标：";
+                                        width: 220px;
+                                        vertical-alignment: center;
+                                    }
+                                    BinaryRadio {
+                                        label-a: "开启";
+                                        label-b: "关闭";
+                                        selected-b: !root.style-display-tray-icon;
+                                        changed(off) => {
+                                            root.style-display-tray-icon-changed(!off);
+                                        }
                                     }
                                 }
                             }

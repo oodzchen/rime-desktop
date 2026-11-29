@@ -180,6 +180,46 @@ pub fn render_schema_spelling_hints_yaml(
     render_schema_custom_yaml(existing_raw, Some(show_spelling_hints), &[])
 }
 
+/// Renders frontend `.custom.yaml` (`weasel.custom.yaml`, `squirrel.custom.yaml`, `ibus_rime.custom.yaml`)
+/// applying modified `style/*` patch entries while preserving all unmanaged keys.
+pub fn render_frontend_custom_yaml(
+    existing_raw: Option<&str>,
+    entries: &[(String, Value)],
+) -> String {
+    let mut root_map = existing_raw
+        .and_then(|raw| serde_yaml_ng::from_str::<Value>(raw).ok())
+        .and_then(|v| match v {
+            Value::Mapping(m) => Some(m),
+            _ => None,
+        })
+        .unwrap_or_default();
+
+    let mut patch_map = match root_map.remove(Value::String("patch".into())) {
+        Some(Value::Mapping(m)) => m,
+        _ => Mapping::new(),
+    };
+
+    for (key_path, val) in entries {
+        if let Some(sub_key) = key_path.strip_prefix("style/") {
+            if matches!(patch_map.get(Value::String("style".into())), Some(Value::Mapping(_))) {
+                if let Some(Value::Mapping(style_map)) =
+                    patch_map.get_mut(Value::String("style".into()))
+                {
+                    style_map.insert(Value::String(sub_key.to_string()), val.clone());
+                    continue;
+                }
+            }
+        }
+        patch_map.insert(Value::String(key_path.clone()), val.clone());
+    }
+
+    root_map.insert(Value::String("patch".into()), Value::Mapping(patch_map));
+
+    let body = serde_yaml_ng::to_string(&Value::Mapping(root_map))
+        .unwrap_or_else(|_| "patch: {}\n".to_string());
+    format!("# Managed by Rime Desktop (unmanaged keys are preserved)\n{body}")
+}
+
 fn remove_managed_aliases(patch: &mut Mapping, include_schema_list: bool) {
     if include_schema_list {
         patch.remove(Value::String("schema_list".into()));
@@ -637,5 +677,31 @@ var:
         assert_eq!(saved["var"]["option"]["emoji"].as_bool(), Some(false));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn renders_weasel_horizontal_patch_preserving_existing_keys() {
+        let existing = r#"patch:
+  style/font_face: "Microsoft YaHei"
+  "app_options/cmd.exe/ascii_mode": true
+"#;
+        let rendered = render_frontend_custom_yaml(
+            Some(existing),
+            &[
+                ("style/horizontal".to_string(), Value::Bool(true)),
+                ("style/font_point".to_string(), Value::Number(16.into())),
+            ],
+        );
+        let parsed: Value = serde_yaml_ng::from_str(&rendered).unwrap();
+        assert_eq!(parsed["patch"]["style/horizontal"].as_bool(), Some(true));
+        assert_eq!(parsed["patch"]["style/font_point"].as_i64(), Some(16));
+        assert_eq!(
+            parsed["patch"]["style/font_face"].as_str(),
+            Some("Microsoft YaHei")
+        );
+        assert_eq!(
+            parsed["patch"]["app_options/cmd.exe/ascii_mode"].as_bool(),
+            Some(true)
+        );
     }
 }

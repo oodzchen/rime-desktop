@@ -1,3 +1,5 @@
+use crate::core::advanced::parse_rime_yaml_lenient;
+use crate::platform::{FrontendKind, RimeProfile};
 use serde_yaml_ng::{Mapping, Value};
 use std::collections::HashMap;
 use std::fs;
@@ -196,6 +198,80 @@ impl SchemaSwitchesState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColorSchemeOption {
+    pub id: String,
+    pub label_zh: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FrontendStyleState {
+    pub supported: bool,
+    pub custom_filename: String,
+    pub uses_candidate_list_layout: bool,
+    pub horizontal: bool,
+    pub inline_preedit: bool,
+    pub color_scheme: String,
+    pub color_scheme_options: Vec<ColorSchemeOption>,
+    pub supports_font_point: bool,
+    pub font_point: i32,
+    pub is_weasel: bool,
+    pub paging_on_scroll: bool,
+    pub display_tray_icon: bool,
+}
+
+impl FrontendStyleState {
+    pub fn diff_patch_entries(&self, initial: &Self) -> Vec<(String, Value)> {
+        if !self.supported {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if self.horizontal != initial.horizontal {
+            if self.uses_candidate_list_layout {
+                out.push((
+                    "style/candidate_list_layout".to_string(),
+                    Value::String(if self.horizontal { "linear" } else { "stacked" }.to_string()),
+                ));
+            } else {
+                out.push(("style/horizontal".to_string(), Value::Bool(self.horizontal)));
+            }
+        }
+        if self.inline_preedit != initial.inline_preedit {
+            out.push((
+                "style/inline_preedit".to_string(),
+                Value::Bool(self.inline_preedit),
+            ));
+        }
+        if self.color_scheme != initial.color_scheme {
+            let val = if self.color_scheme.is_empty() {
+                Value::Null
+            } else {
+                Value::String(self.color_scheme.clone())
+            };
+            out.push(("style/color_scheme".to_string(), val));
+        }
+        if self.supports_font_point && self.font_point != initial.font_point {
+            out.push((
+                "style/font_point".to_string(),
+                Value::Number(self.font_point.clamp(6, 72).into()),
+            ));
+        }
+        if self.is_weasel && self.paging_on_scroll != initial.paging_on_scroll {
+            out.push((
+                "style/paging_on_scroll".to_string(),
+                Value::Bool(self.paging_on_scroll),
+            ));
+        }
+        if self.is_weasel && self.display_tray_icon != initial.display_tray_icon {
+            out.push((
+                "style/display_tray_icon".to_string(),
+                Value::Bool(self.display_tray_icon),
+            ));
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RimeConfigState {
     pub active_schema: String,
     pub schema_list: Vec<String>,
@@ -207,6 +283,7 @@ pub struct RimeConfigState {
     /// true = 候选词显示全拼提示 (translator/spelling_hints > 0), false = 关闭
     pub show_spelling_hints: bool,
     pub switches: SchemaSwitchesState,
+    pub frontend_style: FrontendStyleState,
     pub good_old_caps_lock: bool,
     pub caps_lock: String,
     pub shift_l: String,
@@ -227,6 +304,7 @@ impl Default for RimeConfigState {
             digit_separator_ascii: true,
             show_spelling_hints: true,
             switches: SchemaSwitchesState::default(),
+            frontend_style: FrontendStyleState::default(),
             good_old_caps_lock: true,
             caps_lock: "clear".to_string(),
             shift_l: "commit_code".to_string(),
@@ -927,6 +1005,222 @@ fn parse_key_bindings(val: &Value) -> Option<Vec<KeyBindingRule>> {
     Some(out)
 }
 
+/// Loads effective frontend appearance & candidate bar settings for Weasel, Squirrel, and IBus.
+/// Fcitx5 and Custom profiles return `supported = false` because Fcitx5 manages candidate layout in `classicui.conf`.
+pub fn load_frontend_style(profile: &RimeProfile) -> FrontendStyleState {
+    let (stem, is_weasel, uses_candidate_list_layout, supports_font_point, def_horz, def_font) =
+        match profile.frontend {
+            FrontendKind::Weasel => ("weasel", true, false, true, false, 14),
+            FrontendKind::Squirrel => ("squirrel", false, true, true, false, 16),
+            FrontendKind::IBus => ("ibus_rime", false, false, false, true, 14),
+            FrontendKind::Fcitx5 | FrontendKind::Custom => return FrontendStyleState::default(),
+        };
+
+    let base_name = format!("{stem}.yaml");
+    let custom_filename = format!("{stem}.custom.yaml");
+
+    let mut layer_paths: Vec<(PathBuf, bool)> = Vec::new();
+    for dir in profile.shared_dirs.iter().rev() {
+        let p = dir.join(&base_name);
+        if p.is_file() {
+            layer_paths.push((p, false));
+        }
+    }
+    let build_base = profile.user_dir.join("build").join(&base_name);
+    if build_base.is_file() {
+        layer_paths.push((build_base, false));
+    }
+    let user_base = profile.user_dir.join(&base_name);
+    if user_base.is_file() {
+        layer_paths.push((user_base, false));
+    }
+    let user_custom = profile.user_dir.join(&custom_filename);
+    if user_custom.is_file() {
+        layer_paths.push((user_custom, true));
+    }
+
+    let mut state = FrontendStyleState {
+        supported: true,
+        custom_filename,
+        uses_candidate_list_layout,
+        horizontal: def_horz,
+        inline_preedit: true,
+        color_scheme: String::new(),
+        color_scheme_options: Vec::new(),
+        supports_font_point,
+        font_point: def_font,
+        is_weasel,
+        paging_on_scroll: true,
+        display_tray_icon: false,
+    };
+
+    let mut scheme_map: Vec<(String, String)> = Vec::new();
+
+    for (path, is_patch_file) in layer_paths {
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(doc) = parse_rime_yaml_lenient(&raw) else {
+            continue;
+        };
+        let Some(root) = doc.as_mapping() else {
+            continue;
+        };
+        let layer_map = if is_patch_file {
+            match root.get(Value::String("patch".into())).and_then(Value::as_mapping) {
+                Some(m) => m,
+                None => continue,
+            }
+        } else {
+            root
+        };
+
+        if let Some(schemes) = lookup_layer_node(layer_map, &["preset_color_schemes"])
+            .and_then(Value::as_mapping)
+        {
+            for (k, v) in schemes {
+                let Some(id) = k.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let name = v
+                    .as_mapping()
+                    .and_then(|m| m.get(Value::String("name".into())))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if let Some(existing) = scheme_map.iter_mut().find(|(eid, _)| eid == id) {
+                    if !name.is_empty() {
+                        existing.1 = name;
+                    }
+                } else {
+                    scheme_map.push((id.to_string(), name));
+                }
+            }
+        }
+
+        if uses_candidate_list_layout {
+            if let Some(layout) = lookup_layer_node(layer_map, &["style", "candidate_list_layout"])
+                .and_then(Value::as_str)
+            {
+                match layout.trim() {
+                    "linear" => state.horizontal = true,
+                    "stacked" => state.horizontal = false,
+                    _ => {}
+                }
+            } else if let Some(b) =
+                lookup_layer_node(layer_map, &["style", "horizontal"]).and_then(Value::as_bool)
+            {
+                state.horizontal = b;
+            }
+        } else if let Some(b) =
+            lookup_layer_node(layer_map, &["style", "horizontal"]).and_then(Value::as_bool)
+        {
+            state.horizontal = b;
+        }
+
+        if let Some(b) =
+            lookup_layer_node(layer_map, &["style", "inline_preedit"]).and_then(Value::as_bool)
+        {
+            state.inline_preedit = b;
+        }
+
+        if let Some(val) = lookup_layer_node(layer_map, &["style", "color_scheme"]) {
+            match val {
+                Value::Null => state.color_scheme.clear(),
+                Value::String(s) => {
+                    let trimmed = s.trim();
+                    state.color_scheme = if trimmed == "~" {
+                        String::new()
+                    } else {
+                        trimmed.to_string()
+                    };
+                }
+                _ => {}
+            }
+        }
+
+        if supports_font_point {
+            if let Some(pt) =
+                lookup_layer_node(layer_map, &["style", "font_point"]).and_then(Value::as_i64)
+            {
+                state.font_point = (pt as i32).clamp(6, 72);
+            }
+        }
+
+        if is_weasel {
+            if let Some(b) = lookup_layer_node(layer_map, &["style", "paging_on_scroll"])
+                .and_then(Value::as_bool)
+            {
+                state.paging_on_scroll = b;
+            }
+            if let Some(b) = lookup_layer_node(layer_map, &["style", "display_tray_icon"])
+                .and_then(Value::as_bool)
+            {
+                state.display_tray_icon = b;
+            }
+        }
+    }
+
+    if matches!(profile.frontend, FrontendKind::IBus) {
+        state.color_scheme_options = [
+            ("", "系统默认无高亮"),
+            ("aqua", "碧水 (aqua)"),
+            ("azure", "青天 (azure)"),
+            ("ink", "墨池 (ink)"),
+            ("luna", "明月 (luna)"),
+        ]
+        .into_iter()
+        .map(|(id, label)| ColorSchemeOption {
+            id: id.to_string(),
+            label_zh: label.to_string(),
+        })
+        .collect();
+    } else {
+        state.color_scheme_options = scheme_map
+            .into_iter()
+            .map(|(id, name)| ColorSchemeOption {
+                label_zh: if name.is_empty() {
+                    id.clone()
+                } else {
+                    format!("{name} ({id})")
+                },
+                id,
+            })
+            .collect();
+    }
+
+    if !state.color_scheme.is_empty()
+        && !state
+            .color_scheme_options
+            .iter()
+            .any(|opt| opt.id == state.color_scheme)
+    {
+        state.color_scheme_options.push(ColorSchemeOption {
+            id: state.color_scheme.clone(),
+            label_zh: format!("当前配色 ({})", state.color_scheme),
+        });
+    }
+
+    state
+}
+
+fn lookup_layer_node<'a>(map: &'a Mapping, path: &[&str]) -> Option<&'a Value> {
+    let slash_key = path.join("/");
+    if let Some(val) = map.get(Value::String(slash_key)) {
+        return Some(val);
+    }
+    let mut cur_map = map;
+    for (idx, seg) in path.iter().enumerate() {
+        let v = cur_map.get(Value::String((*seg).to_string()))?;
+        if idx + 1 == path.len() {
+            return Some(v);
+        }
+        cur_map = v.as_mapping()?;
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1107,6 +1401,99 @@ schema:
         .unwrap();
         let t9_sw = load_schema_switches(&tmp, &[], "t9");
         assert!(t9_sw.emoji.supported && t9_sw.single_char.supported);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn loads_weasel_squirrel_ibus_and_fcitx5_frontend_styles() {
+        let tmp = std::env::temp_dir().join("rime_desktop_frontend_style_test");
+        let _ = fs::remove_dir_all(&tmp);
+        let shared = tmp.join("shared");
+        let user = tmp.join("user");
+        fs::create_dir_all(&shared).unwrap();
+        fs::create_dir_all(&user).unwrap();
+
+        fs::write(
+            shared.join("weasel.yaml"),
+            r#"style:
+  color_scheme: aqua
+  font_point: 14
+  inline_preedit: true
+  horizontal: false
+  paging_on_scroll: true
+  display_tray_icon: false
+preset_color_schemes:
+  aqua:
+    name: "碧水／Aqua"
+  nord:
+    name: "远山／Nord"
+"#,
+        )
+        .unwrap();
+
+        let weasel_prof = RimeProfile {
+            frontend: FrontendKind::Weasel,
+            label: "小狼毫".into(),
+            user_dir: user.clone(),
+            shared_dirs: vec![shared.clone()],
+            exists: true,
+        };
+        let initial = load_frontend_style(&weasel_prof);
+        assert!(initial.supported);
+        assert!(!initial.horizontal);
+        assert_eq!(initial.font_point, 14);
+        assert_eq!(initial.color_scheme, "aqua");
+        assert_eq!(initial.color_scheme_options.len(), 2);
+
+        fs::write(
+            user.join("weasel.custom.yaml"),
+            "patch:\n  \"style/horizontal\": true\n  style/font_point: 16\n  style/color_scheme: nord\n",
+        )
+        .unwrap();
+        let patched = load_frontend_style(&weasel_prof);
+        assert!(patched.horizontal);
+        assert_eq!(patched.font_point, 16);
+        assert_eq!(patched.color_scheme, "nord");
+
+        fs::write(
+            shared.join("squirrel.yaml"),
+            "style:\n  candidate_list_layout: linear\n  font_point: 18\n",
+        )
+        .unwrap();
+        let squirrel_prof = RimeProfile {
+            frontend: FrontendKind::Squirrel,
+            label: "鼠须管".into(),
+            user_dir: user.clone(),
+            shared_dirs: vec![shared.clone()],
+            exists: true,
+        };
+        let squirrel = load_frontend_style(&squirrel_prof);
+        assert!(squirrel.supported);
+        assert!(squirrel.uses_candidate_list_layout);
+        assert!(squirrel.horizontal);
+        assert_eq!(squirrel.font_point, 18);
+
+        let ibus_prof = RimeProfile {
+            frontend: FrontendKind::IBus,
+            label: "IBus".into(),
+            user_dir: user.clone(),
+            shared_dirs: vec![shared.clone()],
+            exists: true,
+        };
+        let ibus = load_frontend_style(&ibus_prof);
+        assert!(ibus.supported);
+        assert!(!ibus.supports_font_point);
+        assert_eq!(ibus.color_scheme_options.len(), 5);
+
+        let fcitx_prof = RimeProfile {
+            frontend: FrontendKind::Fcitx5,
+            label: "Fcitx5".into(),
+            user_dir: user.clone(),
+            shared_dirs: vec![shared],
+            exists: true,
+        };
+        assert!(!load_frontend_style(&fcitx_prof).supported);
 
         let _ = fs::remove_dir_all(&tmp);
     }

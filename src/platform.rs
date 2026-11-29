@@ -139,12 +139,14 @@ pub fn default_shared_dirs() -> Vec<PathBuf> {
             if let Ok(base) = std::env::var(env_key) {
                 let rime_root = PathBuf::from(base).join("Rime");
                 if let Ok(entries) = fs::read_dir(rime_root) {
-                    for entry in entries.flatten() {
-                        let data_dir = entry.path().join("data");
-                        if data_dir.is_dir() {
-                            dirs.push(data_dir);
-                        }
-                    }
+                    let mut dirs_found: Vec<PathBuf> = entries
+                        .flatten()
+                        .map(|e| e.path().join("data"))
+                        .filter(|p| p.is_dir())
+                        .collect();
+                    dirs_found.sort();
+                    dirs_found.reverse();
+                    dirs.extend(dirs_found);
                 }
             }
         }
@@ -246,6 +248,12 @@ pub fn resolve_profile_for_dir(path: PathBuf, detected: &[RimeProfile]) -> RimeP
         FrontendKind::IBus
     } else if lower.contains("library/rime") {
         FrontendKind::Squirrel
+    } else if cfg!(target_os = "windows")
+        || lower.contains("weasel")
+        || path.join("weasel.yaml").is_file()
+        || path.join("weasel.custom.yaml").is_file()
+    {
+        FrontendKind::Weasel
     } else {
         FrontendKind::Custom
     };
@@ -511,11 +519,15 @@ fn trigger_weasel(flag: &str, label: &str) -> Result<String, String> {
             if let Ok(base) = std::env::var(env_key) {
                 let rime_root = PathBuf::from(base).join("Rime");
                 if let Ok(entries) = fs::read_dir(rime_root) {
-                    for entry in entries.flatten() {
-                        let exe = entry.path().join("WeaselDeployer.exe");
-                        if exe.is_file() {
-                            return trigger_command(&exe.to_string_lossy(), &[flag], label);
-                        }
+                    let mut exes: Vec<PathBuf> = entries
+                        .flatten()
+                        .map(|e| e.path().join("WeaselDeployer.exe"))
+                        .filter(|p| p.is_file())
+                        .collect();
+                    exes.sort();
+                    exes.reverse();
+                    if let Some(exe) = exes.first() {
+                        return trigger_command(&exe.to_string_lossy(), &[flag], label);
                     }
                 }
             }
@@ -525,7 +537,14 @@ fn trigger_weasel(flag: &str, label: &str) -> Result<String, String> {
 }
 
 fn trigger_command(program: &str, args: &[&str], label: &str) -> Result<String, String> {
-    match Command::new(program).args(args).output() {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    match cmd.output() {
         Ok(out) if out.status.success() => Ok(format!("已触发{label}。")),
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -552,8 +571,10 @@ fn open_with_os_default(target: &std::ffi::OsStr, label: &str) -> Result<(), Str
 
     #[cfg(target_os = "windows")]
     let mut cmd = {
+        use std::os::windows::process::CommandExt;
         let mut c = Command::new("cmd");
         c.args(["/C", "start", ""]).arg(target);
+        c.creation_flags(0x0800_0000);
         c
     };
 

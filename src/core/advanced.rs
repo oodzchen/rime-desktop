@@ -286,6 +286,7 @@ pub fn discover_advanced_files(
         );
     }
 
+    let include_frontend_custom = profile.frontend != FrontendKind::Custom;
     for (cfg_name, label) in frontend_config_candidates(&profile.frontend) {
         let stem = cfg_name.trim_end_matches(".yaml");
         let custom_name = format!("{stem}.custom.yaml");
@@ -296,7 +297,7 @@ pub fn discover_advanced_files(
             custom_name.clone(),
             &format!("{label}补丁"),
             AdvancedSaveTarget::DirectPatchFile(custom_name.clone()),
-            false,
+            include_frontend_custom,
         );
         push_discovered_file(
             &mut out,

@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod core;
 mod platform;
 
@@ -7,9 +9,10 @@ use crate::core::advanced::{
     AdvancedSaveTarget, FieldControl, PendingAdvancedEdit,
 };
 use crate::core::config::{
-    load_effective_config, load_schema_switches, load_spelling_hints, target_label_zh,
-    targets_for_action_kind, KeyBindingRule, RimeConfigState, SchemaSwitchesState,
-    ASCII_SWITCH_ACTIONS, CAPS_LOCK_ACTIONS, KEY_BINDER_ACTION_KINDS, KEY_BINDER_WHEN,
+    load_effective_config, load_frontend_style, load_schema_switches, load_spelling_hints,
+    target_label_zh, targets_for_action_kind, FrontendStyleState, KeyBindingRule, RimeConfigState,
+    SchemaSwitchesState, ASCII_SWITCH_ACTIONS, CAPS_LOCK_ACTIONS, KEY_BINDER_ACTION_KINDS,
+    KEY_BINDER_WHEN,
 };
 use crate::core::packages::fetcher::{CancelToken, PackageError, ProgressPhase};
 use crate::core::packages::manifest::{load_manifest, InstalledPackage};
@@ -19,7 +22,7 @@ use crate::core::packages::registry::{
 use crate::core::packages::transaction::{InstallOutcome, UninstallOutcome};
 use crate::core::packages::PackageManager;
 use crate::core::patch::{
-    render_custom_yaml, render_schema_custom_yaml, save_custom_yaml,
+    render_custom_yaml, render_frontend_custom_yaml, render_schema_custom_yaml, save_custom_yaml,
     save_previously_selected_schema, save_user_yaml_options, save_yaml_with_backup,
 };
 use crate::core::schema::{scan_schemas, schema_file_exists, SchemaEntry};
@@ -73,6 +76,7 @@ struct AppState {
     initial_active_schema: String,
     initial_spelling_hints: bool,
     initial_switches: SchemaSwitchesState,
+    initial_frontend_style: FrontendStyleState,
     existing_custom_raw: Option<String>,
     network: NetworkSettings,
     catalog: Vec<CatalogEntry>,
@@ -120,6 +124,7 @@ impl AppState {
             initial_active_schema: String::new(),
             initial_spelling_hints: true,
             initial_switches: SchemaSwitchesState::default(),
+            initial_frontend_style: FrontendStyleState::default(),
             existing_custom_raw: None,
             network,
             catalog: builtin_catalog(),
@@ -197,6 +202,9 @@ impl AppState {
         self.initial_active_schema = self.config.active_schema.clone();
         self.initial_spelling_hints = self.config.show_spelling_hints;
         self.initial_switches = self.config.switches.clone();
+        let frontend_style = load_frontend_style(&profile);
+        self.config.frontend_style = frontend_style.clone();
+        self.initial_frontend_style = frontend_style;
         self.installed_packages = load_manifest(&profile.user_dir)
             .map(|m| m.packages)
             .unwrap_or_default();
@@ -573,6 +581,18 @@ impl AppState {
             }
         }
 
+        let style_entries = self
+            .config
+            .frontend_style
+            .diff_patch_entries(&self.initial_frontend_style);
+        if !style_entries.is_empty() && !self.config.frontend_style.custom_filename.is_empty() {
+            let custom_name = self.config.frontend_style.custom_filename.clone();
+            let existing_raw = fs::read_to_string(profile.user_dir.join(&custom_name)).ok();
+            let rendered = render_frontend_custom_yaml(existing_raw.as_deref(), &style_entries);
+            save_yaml_with_backup(&profile.user_dir, &custom_name, &rendered)?;
+            self.initial_frontend_style = self.config.frontend_style.clone();
+        }
+
         let mut advanced_written = false;
         if let Some(adv_edits) = compiled_advanced {
             if let Some(entry) = self
@@ -848,6 +868,7 @@ fn sync_all_widgets(ui: &MainWindow, st: &AppState) {
     ui.set_opt_digit_separator_ascii(st.config.digit_separator_ascii);
     ui.set_opt_spelling_hints(st.config.show_spelling_hints);
     sync_schema_switches_ui(ui, &st.config.switches);
+    sync_frontend_style_ui(ui, &st.config.frontend_style);
 
     ui.set_good_old_caps_lock(st.config.good_old_caps_lock);
     ui.set_caps_lock_index(find_option_index(CAPS_LOCK_ACTIONS, &st.config.caps_lock));
@@ -894,6 +915,29 @@ fn sync_schema_switches_ui(ui: &MainWindow, sw: &SchemaSwitchesState) {
     ui.set_opt_sw_full_shape(sw.full_shape.enabled);
     ui.set_has_sw_single_char(sw.single_char.supported);
     ui.set_opt_sw_single_char(sw.single_char.enabled);
+}
+
+fn sync_frontend_style_ui(ui: &MainWindow, fs_state: &FrontendStyleState) {
+    ui.set_has_frontend_style(fs_state.supported);
+    ui.set_style_horizontal(fs_state.horizontal);
+    ui.set_style_inline_preedit(fs_state.inline_preedit);
+    let labels: Vec<SharedString> = fs_state
+        .color_scheme_options
+        .iter()
+        .map(|o| o.label_zh.clone().into())
+        .collect();
+    ui.set_style_color_scheme_options(ModelRc::new(VecModel::from(labels)));
+    let scheme_idx = fs_state
+        .color_scheme_options
+        .iter()
+        .position(|o| o.id == fs_state.color_scheme)
+        .unwrap_or(0) as i32;
+    ui.set_style_color_scheme_index(scheme_idx);
+    ui.set_style_supports_font_point(fs_state.supports_font_point);
+    ui.set_style_font_point(fs_state.font_point);
+    ui.set_style_is_weasel(fs_state.is_weasel);
+    ui.set_style_paging_on_scroll(fs_state.paging_on_scroll);
+    ui.set_style_display_tray_icon(fs_state.display_tray_icon);
 }
 
 fn mirror_preset_index_for(prefix: &str) -> i32 {
@@ -1464,6 +1508,68 @@ fn main() -> Result<(), slint::PlatformError> {
     bind_schema_switch_cb!(on_opt_sw_emoji_changed, set_opt_sw_emoji, emoji);
     bind_schema_switch_cb!(on_opt_sw_full_shape_changed, set_opt_sw_full_shape, full_shape);
     bind_schema_switch_cb!(on_opt_sw_single_char_changed, set_opt_sw_single_char, single_char);
+
+    // 通用 -> 外观与候选框 callbacks
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_style_horizontal_changed(move |v| {
+            let mut st = state.borrow_mut();
+            st.config.frontend_style.horizontal = v;
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_style_horizontal(v);
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_style_inline_preedit_changed(move |v| {
+            let mut st = state.borrow_mut();
+            st.config.frontend_style.inline_preedit = v;
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_style_inline_preedit(v);
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        ui.on_style_color_scheme_changed(move |idx| {
+            let mut st = state.borrow_mut();
+            if let Some(opt) = st.config.frontend_style.color_scheme_options.get(idx as usize) {
+                st.config.frontend_style.color_scheme = opt.id.clone();
+            }
+        });
+    }
+    {
+        let state = state.clone();
+        ui.on_style_font_point_changed(move |v| {
+            let mut st = state.borrow_mut();
+            st.config.frontend_style.font_point = v.clamp(6, 72);
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_style_paging_on_scroll_changed(move |v| {
+            let mut st = state.borrow_mut();
+            st.config.frontend_style.paging_on_scroll = v;
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_style_paging_on_scroll(v);
+            }
+        });
+    }
+    {
+        let ui_weak = ui.as_weak();
+        let state = state.clone();
+        ui.on_style_display_tray_icon_changed(move |v| {
+            let mut st = state.borrow_mut();
+            st.config.frontend_style.display_tray_icon = v;
+            if let Some(ui) = ui_weak.upgrade() {
+                ui.set_style_display_tray_icon(v);
+            }
+        });
+    }
 
     // 通用 -> 修饰键 callbacks
     {
