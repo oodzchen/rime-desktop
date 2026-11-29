@@ -6,6 +6,8 @@
 
 一款轻量、跨平台的 Rime 输入法桌面配置工具，支持 Linux（Fcitx5、IBus）、macOS（鼠须管）与 Windows（小狼毫）。由于"鼠须管"、"小狼毫"等皆为毛笔别称，此工具主要用于管理各输入方案配置，可类比为毛笔笔筒，古时雅称“裘钟”。
 
+> **注意**：本项目**不负责安装 Rime 输入法本身，仅用于可视化管理 Rime 配置**。使用前请先在系统中自行安装对应平台的 Rime 输入法（Windows：小狼毫、macOS：鼠须管、Linux：Fcitx5-Rime 或 IBus-Rime）并启用一次以生成配置目录。
+
 ## 特色
 
 - 自动检测系统上 Rime 的安装状态，识别配置目录。支持配置默认输入方案、调整每页候选词数量、中英文、中英文标点、简繁、表情符号、全半角及单字等。
@@ -23,8 +25,6 @@
   - Debian / Ubuntu：下载 `.deb` 包并执行 `sudo apt install ./rime-desktop_*.deb`。
   - Fedora / RHEL / openSUSE：下载 `.rpm` 包并执行 `sudo dnf install ./rime-desktop-*.rpm`。
   - 通用便携版：下载 `.tar.gz` 压缩包，解压后运行 `./install.sh` 安装到用户目录，或直接运行 `./rime-desktop`。
-
-> 使用前请先在系统中安装对应平台的 Rime 输入法（Windows：小狼毫、macOS：鼠须管、Linux：Fcitx5-Rime 或 IBus-Rime）并启用一次以生成配置目录。
 
 ## 开源协议
 
