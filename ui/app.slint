@@ -210,8 +210,9 @@ component BinaryRadio inherits HorizontalLayout {
 }
 
 export component MainWindow inherits Window {
-    title: "Rime 桌面配置";
+    title: "裘钟 · Rime Desktop";
     in property <string> app-font-family: "";
+    in property <string> app-version: "v0.6.0";
     default-font-family: root.app-font-family;
     preferred-width: 960px;
     preferred-height: 680px;
@@ -224,7 +225,7 @@ export component MainWindow inherits Window {
     // Gate state: false on first launch until a Rime directory is confirmed and saved.
     in-out property <bool> directory-configured: false;
 
-    // Navigation: 0 = 通用, 1 = 快捷键, 2 = 方案库, 3 = 高级
+    // Navigation: 0 = 通用, 1 = 快捷键, 2 = 方案库, 3 = 高级, 4 = 关于
     in-out property <int> active-tab: 0;
 
     // Directory selector
@@ -388,6 +389,9 @@ export component MainWindow inherits Window {
     callback advanced-field-select-changed(int, string, string);
     callback advanced-field-int-changed(string, int);
 
+    // 关于
+    callback open-source-repo-clicked();
+
     // ============================================================
     // 首次启动：无边框无底色居中目录选择表单
     // ============================================================
@@ -405,10 +409,29 @@ export component MainWindow inherits Window {
                     padding: 16px;
                     spacing: 16px;
 
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: start;
+
+                        Text {
+                            text: "裘钟";
+                            font-size: 20px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+
+                        Text {
+                            text: "Rime Desktop";
+                            font-size: 13px;
+                            opacity: 0.58;
+                            vertical-alignment: center;
+                        }
+                    }
+
                     Text {
                         text: "指定 Rime 配置目录";
-                        font-size: 20px;
-                        font-weight: 700;
+                        font-size: 15px;
+                        font-weight: 600;
                     }
 
                     VerticalLayout {
@@ -494,11 +517,23 @@ export component MainWindow inherits Window {
                 padding-right: 16px;
                 spacing: 12px;
 
-                Text {
-                    text: "Rime 桌面配置";
-                    font-size: 16px;
-                    font-weight: 700;
-                    vertical-alignment: center;
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+
+                    Text {
+                        text: "裘钟";
+                        font-size: 16px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+
+                    Text {
+                        text: "Rime Desktop";
+                        font-size: 12px;
+                        opacity: 0.58;
+                        vertical-alignment: center;
+                    }
                 }
 
                 Rectangle {
@@ -548,7 +583,6 @@ export component MainWindow inherits Window {
                 VerticalLayout {
                     padding: 12px;
                     spacing: 6px;
-                    alignment: start;
 
                     NavItem {
                         label: "通用";
@@ -572,6 +606,21 @@ export component MainWindow inherits Window {
                         label: "高级";
                         active: root.active-tab == 3;
                         clicked => { root.active-tab = 3; }
+                    }
+
+                    Rectangle {
+                        vertical-stretch: 1;
+                    }
+
+                    Rectangle {
+                        height: 1px;
+                        background: root.subtle-border;
+                    }
+
+                    NavItem {
+                        label: "关于";
+                        active: root.active-tab == 4;
+                        clicked => { root.active-tab = 4; }
                     }
                 }
             }
@@ -1642,6 +1691,158 @@ export component MainWindow inherits Window {
                                                 edited(val) => {
                                                     root.advanced-field-text-edited(row.yaml_key, val);
                                                 }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // TAB 4: 关于
+                if root.active-tab == 4 : VerticalLayout {
+                    alignment: center;
+                    padding: 24px;
+
+                    HorizontalLayout {
+                        alignment: center;
+
+                        VerticalBox {
+                            width: 520px;
+                            spacing: 18px;
+
+                            VerticalLayout {
+                                spacing: 4px;
+
+                                Text {
+                                    text: "裘钟";
+                                    font-size: 28px;
+                                    font-weight: 700;
+                                    horizontal-alignment: center;
+                                }
+
+                                Text {
+                                    text: "Rime Desktop";
+                                    font-size: 13px;
+                                    opacity: 0.58;
+                                    horizontal-alignment: center;
+                                }
+
+                                Text {
+                                    text: "跨平台 Rime 输入法可视化配置与方案管理工具";
+                                    font-size: 13px;
+                                    opacity: 0.72;
+                                    horizontal-alignment: center;
+                                }
+                            }
+
+                            Rectangle {
+                                border-width: 1px;
+                                border-color: root.subtle-border;
+                                border-radius: 8px;
+                                background: Palette.alternate-background;
+
+                                VerticalLayout {
+                                    padding-left: 16px;
+                                    padding-right: 16px;
+                                    padding-top: 6px;
+                                    padding-bottom: 6px;
+                                    spacing: 0px;
+
+                                    HorizontalLayout {
+                                        height: 40px;
+                                        spacing: 12px;
+                                        Text {
+                                            text: "版本";
+                                            width: 84px;
+                                            font-size: 13px;
+                                            font-weight: 600;
+                                            opacity: 0.8;
+                                            vertical-alignment: center;
+                                        }
+                                        Text {
+                                            text: root.app-version;
+                                            font-size: 13px;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        height: 1px;
+                                        background: root.subtle-border;
+                                    }
+
+                                    HorizontalLayout {
+                                        height: 40px;
+                                        spacing: 12px;
+                                        Text {
+                                            text: "作者";
+                                            width: 84px;
+                                            font-size: 13px;
+                                            font-weight: 600;
+                                            opacity: 0.8;
+                                            vertical-alignment: center;
+                                        }
+                                        Text {
+                                            text: "Kholin";
+                                            font-size: 13px;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        height: 1px;
+                                        background: root.subtle-border;
+                                    }
+
+                                    HorizontalLayout {
+                                        height: 40px;
+                                        spacing: 12px;
+                                        Text {
+                                            text: "开源协议";
+                                            width: 84px;
+                                            font-size: 13px;
+                                            font-weight: 600;
+                                            opacity: 0.8;
+                                            vertical-alignment: center;
+                                        }
+                                        Text {
+                                            text: "BSD 3-Clause License（与 Rime 保持一致）";
+                                            font-size: 13px;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        height: 1px;
+                                        background: root.subtle-border;
+                                    }
+
+                                    HorizontalLayout {
+                                        height: 42px;
+                                        spacing: 12px;
+                                        Text {
+                                            text: "源码地址";
+                                            width: 84px;
+                                            font-size: 13px;
+                                            font-weight: 600;
+                                            opacity: 0.8;
+                                            vertical-alignment: center;
+                                        }
+                                        Text {
+                                            horizontal-stretch: 1;
+                                            text: "https://github.com/oodzchen/rime-desktop";
+                                            font-size: 13px;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Button {
+                                                height: 28px;
+                                                text: "打开仓库";
+                                                clicked => { root.open-source-repo-clicked(); }
                                             }
                                         }
                                     }

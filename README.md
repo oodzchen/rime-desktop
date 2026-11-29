@@ -1,4 +1,4 @@
-# Rime Desktop
+# 裘钟 · Rime Desktop
 
 A lightweight, cross-platform visual configuration manager for the **Rime** input method engine (Fcitx5-Rime, IBus-Rime, Squirrel, Weasel), built with **Rust** and **Slint**.
 
@@ -30,4 +30,4 @@ cargo build --release --features skia
 
 ## License
 
-Licensed under **GPL-3.0-or-later** (compatible with Slint's GPLv3 license).
+Licensed under the **BSD 3-Clause License** ([LICENSE](LICENSE)), consistent with [Rime (librime)](https://github.com/rime/librime).

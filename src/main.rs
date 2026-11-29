@@ -25,7 +25,7 @@ use crate::core::patch::{
 use crate::core::schema::{scan_schemas, schema_file_exists, SchemaEntry};
 use crate::platform::{
     apply_schema_after_deploy, deploy_profile, detect_cjk_font_family, detect_profiles,
-    expand_user_path, load_saved_app_config, open_file_in_default_editor,
+    expand_user_path, load_saved_app_config, open_file_in_default_editor, open_url_in_browser,
     query_active_schema_runtime, resolve_profile_for_dir, save_app_config, FrontendKind,
     NetworkSettings, RimeProfile, SavedAppConfig,
 };
@@ -1195,6 +1195,7 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let ui = MainWindow::new()?;
     ui.set_app_font_family(detect_cjk_font_family().into());
+    ui.set_app_version(concat!("v", env!("CARGO_PKG_VERSION")).into());
     let state = Rc::new(RefCell::new(AppState::new(force_setup)));
     let pkg_events: Arc<Mutex<VecDeque<PackageWorkerEvent>>> =
         Arc::new(Mutex::new(VecDeque::new()));
@@ -2174,6 +2175,14 @@ fn main() -> Result<(), slint::PlatformError> {
             );
             if let Some(ui) = ui_weak.upgrade() {
                 ui.set_advanced_summary_text(st.advanced_summary_text().into());
+            }
+        });
+    }
+
+    {
+        ui.on_open_source_repo_clicked(move || {
+            if let Err(err) = open_url_in_browser("https://github.com/oodzchen/rime-desktop") {
+                eprintln!("{err}");
             }
         });
     }

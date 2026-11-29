@@ -90,14 +90,14 @@ impl ArchiveFetcher {
 
         let api_agent = Agent::config_builder()
             .proxy(proxy.clone())
-            .user_agent("rime-desktop/0.1")
+            .user_agent(concat!("rime-desktop/", env!("CARGO_PKG_VERSION")))
             .timeout_global(Some(Duration::from_secs(15)))
             .build()
             .new_agent();
 
         let download_agent = Agent::config_builder()
             .proxy(proxy)
-            .user_agent("rime-desktop/0.1")
+            .user_agent(concat!("rime-desktop/", env!("CARGO_PKG_VERSION")))
             .timeout_connect(Some(Duration::from_secs(15)))
             .timeout_recv_response(Some(Duration::from_secs(30)))
             .build()

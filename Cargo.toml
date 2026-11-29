@@ -1,9 +1,11 @@
 [package]
 name = "rime-desktop"
-version = "0.1.0"
+version = "0.6.0"
 edition = "2024"
+authors = ["Kholin"]
 description = "Lightweight cross-platform visual configuration manager for the Rime input method engine"
-license = "GPL-3.0-or-later"
+license = "BSD-3-Clause"
+repository = "https://github.com/oodzchen/rime-desktop"
 readme = "README.md"
 
 [dependencies]

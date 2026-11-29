@@ -535,30 +535,39 @@ fn trigger_command(program: &str, args: &[&str], label: &str) -> Result<String, 
     }
 }
 
-/// Open a configuration file in the OS default editor/viewer without blocking the UI.
-pub fn open_file_in_default_editor(path: &Path) -> Result<(), String> {
+fn open_with_os_default(target: &std::ffi::OsStr, label: &str) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     let mut cmd = {
         let mut c = Command::new("xdg-open");
-        c.arg(path);
+        c.arg(target);
         c
     };
 
     #[cfg(target_os = "macos")]
     let mut cmd = {
         let mut c = Command::new("open");
-        c.arg(path);
+        c.arg(target);
         c
     };
 
     #[cfg(target_os = "windows")]
     let mut cmd = {
         let mut c = Command::new("cmd");
-        c.args(["/C", "start", ""]).arg(path);
+        c.args(["/C", "start", ""]).arg(target);
         c
     };
 
     cmd.spawn()
         .map(|_| ())
-        .map_err(|err| format!("无法用系统默认编辑器打开 {}: {err}", path.display()))
+        .map_err(|err| format!("无法{label} {}: {err}", target.to_string_lossy()))
+}
+
+/// Open a configuration file in the OS default editor/viewer without blocking the UI.
+pub fn open_file_in_default_editor(path: &Path) -> Result<(), String> {
+    open_with_os_default(path.as_os_str(), "用系统默认编辑器打开")
+}
+
+/// Open a web URL in the OS default browser without blocking the UI.
+pub fn open_url_in_browser(url: &str) -> Result<(), String> {
+    open_with_os_default(std::ffi::OsStr::new(url), "在浏览器中打开")
 }
