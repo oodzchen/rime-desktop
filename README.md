@@ -1,5 +1,7 @@
 # 裘钟 · Rime Desktop
 
+![裘钟 · Rime Desktop 界面演示](docs/screenshot.png)
+
 一款轻量、跨平台的 Rime 输入法桌面配置工具，支持 Linux（Fcitx5、IBus）、macOS（鼠须管）与 Windows（小狼毫）。由于"鼠须管"、"小狼毫"等皆为毛笔别称，此工具主要用于管理各输入方案配置，可类比为毛笔笔筒，古时雅称“裘钟”。
 
 ## 特色
