@@ -1,5 +1,5 @@
 use crate::core::packages::manifest::normalize_rel_path;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -248,6 +248,12 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
     ]
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetectedPackageScope {
+    UserDir,
+    SharedDir,
+}
+
 pub fn is_locally_installed(user_dir: &Path, entry: &CatalogEntry) -> bool {
     entry.detect_markers.iter().any(|group| {
         !group.is_empty() && group.iter().all(|rel| user_dir.join(rel).is_file())
@@ -269,11 +275,33 @@ pub fn is_installed_in_dirs(
     })
 }
 
-pub fn detect_local_package_ids(user_dir: &Path, catalog: &[CatalogEntry]) -> HashSet<String> {
+/// Detects whether a catalog package exists in `user_dir` (preferred) or in any `shared_dirs`.
+pub fn detect_package_scope(
+    user_dir: &Path,
+    shared_dirs: &[PathBuf],
+    entry: &CatalogEntry,
+) -> Option<DetectedPackageScope> {
+    if is_locally_installed(user_dir, entry) {
+        Some(DetectedPackageScope::UserDir)
+    } else if is_installed_in_dirs(user_dir, shared_dirs, entry) {
+        Some(DetectedPackageScope::SharedDir)
+    } else {
+        None
+    }
+}
+
+/// Detects built-in catalog packages present in `user_dir` or `shared_dirs`,
+/// recording whether each was found in the user directory or a system shared directory.
+pub fn detect_local_packages(
+    user_dir: &Path,
+    shared_dirs: &[PathBuf],
+    catalog: &[CatalogEntry],
+) -> HashMap<String, DetectedPackageScope> {
     catalog
         .iter()
-        .filter(|entry| is_locally_installed(user_dir, entry))
-        .map(|entry| entry.id.clone())
+        .filter_map(|entry| {
+            detect_package_scope(user_dir, shared_dirs, entry).map(|scope| (entry.id.clone(), scope))
+        })
         .collect()
 }
 
@@ -507,26 +535,58 @@ mod tests {
     fn detects_locally_installed_catalog_packages() {
         let tmp = std::env::temp_dir().join("rime_desktop_local_detect_test");
         let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(tmp.join("cn_dicts")).unwrap();
-        std::fs::write(tmp.join("rime_ice.schema.yaml"), "schema:\n  schema_id: rime_ice\n")
-            .unwrap();
-        std::fs::write(tmp.join("cn_dicts/base.dict.yaml"), "test").unwrap();
-        std::fs::write(tmp.join("wanxiang.schema.yaml"), "schema:\n  schema_id: wanxiang\n")
-            .unwrap();
-        std::fs::write(tmp.join("wanxiang-lts-zh-hans.gram"), "gram").unwrap();
-        std::fs::write(tmp.join("luna_pinyin.schema.yaml"), "schema:\n  schema_id: luna_pinyin\n")
-            .unwrap();
-        std::fs::write(tmp.join("luna_pinyin.dict.yaml"), "name: luna_pinyin\n").unwrap();
+        let user_dir = tmp.join("user");
+        let shared_dir = tmp.join("shared");
+        std::fs::create_dir_all(user_dir.join("cn_dicts")).unwrap();
+        std::fs::create_dir_all(shared_dir.join("cn_dicts")).unwrap();
+
+        // Preinstalled system files in shared_dir (e.g., /usr/share/rime-data).
+        std::fs::write(
+            shared_dir.join("rime_ice.schema.yaml"),
+            "schema:\n  schema_id: rime_ice\n",
+        )
+        .unwrap();
+        std::fs::write(shared_dir.join("cn_dicts/base.dict.yaml"), "test").unwrap();
+
+        // User files in user_dir (including an override in cn_dicts to verify UserDir priority).
+        std::fs::write(user_dir.join("cn_dicts/8105.dict.yaml"), "user").unwrap();
+        std::fs::write(
+            user_dir.join("wanxiang.schema.yaml"),
+            "schema:\n  schema_id: wanxiang\n",
+        )
+        .unwrap();
+        std::fs::write(user_dir.join("wanxiang-lts-zh-hans.gram"), "gram").unwrap();
+        std::fs::write(
+            user_dir.join("luna_pinyin.schema.yaml"),
+            "schema:\n  schema_id: luna_pinyin\n",
+        )
+        .unwrap();
+        std::fs::write(user_dir.join("luna_pinyin.dict.yaml"), "name: luna_pinyin\n").unwrap();
 
         let catalog = builtin_catalog();
-        let detected = detect_local_package_ids(&tmp, &catalog);
-        assert!(detected.contains("iDvel/rime-ice"));
-        assert!(detected.contains("iDvel/rime-ice:others/recipes/cn_dicts"));
-        assert!(detected.contains("amzxyz/rime_wanxiang"));
-        assert!(detected.contains("rime-ice-grammar"));
-        assert!(detected.contains("rime/rime-luna-pinyin"));
-        assert!(!detected.contains("Mintimate/oh-my-rime"));
-        assert!(!detected.contains("rime/rime-wubi"));
+        let detected = detect_local_packages(&user_dir, &[shared_dir], &catalog);
+        assert_eq!(
+            detected.get("iDvel/rime-ice"),
+            Some(&DetectedPackageScope::SharedDir)
+        );
+        assert_eq!(
+            detected.get("iDvel/rime-ice:others/recipes/cn_dicts"),
+            Some(&DetectedPackageScope::UserDir)
+        );
+        assert_eq!(
+            detected.get("amzxyz/rime_wanxiang"),
+            Some(&DetectedPackageScope::UserDir)
+        );
+        assert_eq!(
+            detected.get("rime-ice-grammar"),
+            Some(&DetectedPackageScope::UserDir)
+        );
+        assert_eq!(
+            detected.get("rime/rime-luna-pinyin"),
+            Some(&DetectedPackageScope::UserDir)
+        );
+        assert!(!detected.contains_key("Mintimate/oh-my-rime"));
+        assert!(!detected.contains_key("rime/rime-wubi"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

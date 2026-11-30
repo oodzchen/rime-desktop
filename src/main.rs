@@ -17,7 +17,8 @@ use crate::core::config::{
 use crate::core::packages::fetcher::{CancelToken, PackageError, ProgressPhase};
 use crate::core::packages::manifest::{load_manifest, InstalledPackage};
 use crate::core::packages::registry::{
-    builtin_catalog, detect_local_package_ids, parse_custom_spec, source_from_spec, CatalogEntry,
+    builtin_catalog, detect_local_packages, parse_custom_spec, source_from_spec, CatalogEntry,
+    DetectedPackageScope,
 };
 use crate::core::packages::transaction::{InstallOutcome, UninstallOutcome};
 use crate::core::packages::PackageManager;
@@ -84,7 +85,7 @@ struct AppState {
     network: NetworkSettings,
     catalog: Vec<CatalogEntry>,
     installed_packages: Vec<InstalledPackage>,
-    locally_detected_packages: HashSet<String>,
+    locally_detected_packages: HashMap<String, DetectedPackageScope>,
     remote_versions: HashMap<String, String>,
     package_filter: i32,
     active_cancel_token: Option<CancelToken>,
@@ -132,7 +133,7 @@ impl AppState {
             network,
             catalog: builtin_catalog(),
             installed_packages: Vec::new(),
-            locally_detected_packages: HashSet::new(),
+            locally_detected_packages: HashMap::new(),
             remote_versions: HashMap::new(),
             package_filter: 0,
             active_cancel_token: None,
@@ -212,7 +213,7 @@ impl AppState {
             .map(|m| m.packages)
             .unwrap_or_default();
         self.locally_detected_packages =
-            detect_local_package_ids(&profile.user_dir, &self.catalog);
+            detect_local_packages(&profile.user_dir, &profile.shared_dirs, &self.catalog);
         self.refresh_advanced_files(false);
     }
 
@@ -971,6 +972,28 @@ fn mirror_preset_index_for(prefix: &str) -> i32 {
     }
 }
 
+fn unmanaged_detected_hint(detected: &HashMap<String, DetectedPackageScope>) -> String {
+    let total = detected.len();
+    let shared_count = detected
+        .values()
+        .filter(|s| **s == DetectedPackageScope::SharedDir)
+        .count();
+    let user_count = total.saturating_sub(shared_count);
+    if shared_count > 0 && user_count == 0 {
+        format!(
+            "检测到 {total} 个系统预装方案，尚未纳入方案库管理；点击「重新安装」可安装到用户目录并开启版本更新管理。"
+        )
+    } else if shared_count > 0 {
+        format!(
+            "检测到 {total} 个本地/系统预装方案，尚未通过方案库记录版本；点击「重新安装」可纳入版本与更新管理。"
+        )
+    } else {
+        format!(
+            "当前目录检测到 {total} 个本地已安装方案，尚未通过方案库记录版本；点击「重新安装」可纳入版本与更新管理。"
+        )
+    }
+}
+
 fn sync_packages_ui(ui: &MainWindow, st: &AppState) {
     let installed_map: HashMap<&str, &InstalledPackage> = st
         .installed_packages
@@ -985,7 +1008,7 @@ fn sync_packages_ui(ui: &MainWindow, st: &AppState) {
     for pkg in &st.installed_packages {
         installed_union_ids.insert(pkg.id.as_str());
     }
-    for local_id in &st.locally_detected_packages {
+    for local_id in st.locally_detected_packages.keys() {
         installed_union_ids.insert(local_id.as_str());
     }
 
@@ -993,8 +1016,8 @@ fn sync_packages_ui(ui: &MainWindow, st: &AppState) {
         seen_ids.insert(entry.id.as_str());
         let inst = installed_map.get(entry.id.as_str()).copied();
         let managed = inst.is_some();
-        let local_detected = st.locally_detected_packages.contains(&entry.id);
-        let installed = managed || local_detected;
+        let detected_scope = st.locally_detected_packages.get(&entry.id).copied();
+        let installed = managed || detected_scope.is_some();
         if st.package_filter == 1 && !installed {
             continue;
         }
@@ -1013,8 +1036,11 @@ fn sync_packages_ui(ui: &MainWindow, st: &AppState) {
             } else {
                 format!("已安装 {} ({} 文件)", pkg.version, pkg.files.len())
             }
-        } else if local_detected {
-            "已安装（本地）".to_string()
+        } else if let Some(scope) = detected_scope {
+            match scope {
+                DetectedPackageScope::UserDir => "已安装（本地）".to_string(),
+                DetectedPackageScope::SharedDir => "已安装（系统预装）".to_string(),
+            }
         } else {
             String::new()
         };
@@ -1235,7 +1261,13 @@ fn run_inspect_cli() {
             .map(|m| m.packages.len())
             .unwrap_or(0);
         let catalog = builtin_catalog();
-        let local_detected = detect_local_package_ids(&first.user_dir, &catalog);
+        let local_detected =
+            detect_local_packages(&first.user_dir, &first.shared_dirs, &catalog);
+        let user_detected = local_detected
+            .values()
+            .filter(|s| **s == DetectedPackageScope::UserDir)
+            .count();
+        let shared_detected = local_detected.len().saturating_sub(user_detected);
         println!("当前方案: {}", cfg.active_schema);
         println!("每页候选数: {}", cfg.page_size);
         println!("方案选单快捷键: {}", cfg.primary_switcher_hotkey());
@@ -1244,7 +1276,7 @@ fn run_inspect_cli() {
             cfg.digit_separator_ascii, cfg.show_spelling_hints
         );
         println!(
-            "方案库已纳管包: {pkgs}, 本地目录自动探测方案: {}",
+            "方案库已纳管包: {pkgs}, 本地/系统预装自动探测方案: {} (用户目录 {user_detected}, 系统共享 {shared_detected})",
             local_detected.len()
         );
         let adv_files = discover_advanced_files(first, &cfg.active_schema);
@@ -1987,11 +2019,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         ui.set_pkg_status_text("当前尚未安装任何可检查更新的配置包。".into());
                     } else {
                         ui.set_pkg_status_text(
-                            format!(
-                                "当前目录检测到 {} 个本地已安装方案，尚未通过方案库记录版本；点击「重新安装」可纳入版本与更新管理。",
-                                st.locally_detected_packages.len()
-                            )
-                            .into(),
+                            unmanaged_detected_hint(&st.locally_detected_packages).into(),
                         );
                     }
                     return;
@@ -2158,11 +2186,8 @@ fn main() -> Result<(), slint::PlatformError> {
                                         ui.set_pkg_status_text("当前尚未通过方案库安装任何配置包。".into());
                                     } else {
                                         ui.set_pkg_status_text(
-                                            format!(
-                                                "当前目录检测到 {} 个本地已安装方案，点击「重新安装」可纳入版本与更新管理。",
-                                                st.locally_detected_packages.len()
-                                            )
-                                            .into(),
+                                            unmanaged_detected_hint(&st.locally_detected_packages)
+                                                .into(),
                                         );
                                     }
                                 } else if updates_found > 0 {
