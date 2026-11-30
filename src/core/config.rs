@@ -195,6 +195,27 @@ impl SchemaSwitchesState {
         }
         out
     }
+
+    /// Exports `var/option/<name>` updates for all supported switches so `user.yaml`
+    /// stays aligned with configured schema defaults on deploy.
+    pub fn all_user_yaml_updates(&self) -> Vec<(String, bool)> {
+        let mut out = Vec::new();
+        for cur in [
+            &self.ascii_mode,
+            &self.ascii_punct,
+            &self.traditional,
+            &self.emoji,
+            &self.full_shape,
+            &self.single_char,
+        ] {
+            if cur.supported {
+                if let Some(binding) = &cur.binding {
+                    out.extend(binding.user_yaml_updates(cur.enabled));
+                }
+            }
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

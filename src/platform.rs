@@ -379,20 +379,103 @@ pub fn query_active_schema_runtime(profile: &RimeProfile) -> Option<String> {
     fcitx5_get_current_schema()
 }
 
-/// Switches the running frontend's active schema (reapplying freshly deployed switch defaults)
-/// and optional initial ASCII mode after deploy completes.
+/// Pre-deploy timestamps used to detect when an asynchronous Fcitx5-Rime deploy finishes.
+#[derive(Debug, Clone, Default)]
+pub struct DeploySnapshot {
+    pub last_build_time: Option<i64>,
+    pub build_schema_mtime: Option<std::time::SystemTime>,
+}
+
+/// Captures `user.yaml` `var/last_build_time` and `build/<schema>.schema.yaml` mtime before deploy.
+pub fn capture_deploy_snapshot(user_dir: &Path, schema_id: &str) -> DeploySnapshot {
+    DeploySnapshot {
+        last_build_time: read_user_yaml_last_build_time(user_dir),
+        build_schema_mtime: read_build_schema_mtime(user_dir, schema_id),
+    }
+}
+
+fn read_user_yaml_last_build_time(user_dir: &Path) -> Option<i64> {
+    let raw = fs::read_to_string(user_dir.join("user.yaml")).ok()?;
+    let doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(&raw).ok()?;
+    doc.get("var")?.get("last_build_time")?.as_i64()
+}
+
+fn read_build_schema_mtime(user_dir: &Path, schema_id: &str) -> Option<std::time::SystemTime> {
+    if schema_id.is_empty() {
+        return None;
+    }
+    fs::metadata(user_dir.join("build").join(format!("{schema_id}.schema.yaml")))
+        .ok()?
+        .modified()
+        .ok()
+}
+
+/// Waits for an asynchronous Fcitx5-Rime deploy to complete, ensures `user.yaml` options match
+/// the configured schema switches, and re-applies the active schema (or restarts Fcitx5 when
+/// supported) so `fcitx5-rime`'s pre-deploy `savedOptions_` snapshot cannot revert new defaults.
 pub fn apply_schema_after_deploy(
     profile: &RimeProfile,
     schema_id: &str,
     ascii_mode_override: Option<bool>,
+    snapshot: DeploySnapshot,
+    user_yaml_updates: Vec<(String, bool)>,
+    reset_runtime_switches: bool,
 ) {
     if profile.frontend != FrontendKind::Fcitx5 || schema_id.is_empty() {
         return;
     }
+    let user_dir = profile.user_dir.clone();
     let schema = schema_id.to_string();
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(400));
-        for _ in 0..50 {
+        // Phase 1: Wait until librime finishes building (up to 30s).
+        let mut build_completed = false;
+        for tick in 0..150 {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let cur_build_time = read_user_yaml_last_build_time(&user_dir);
+            let cur_mtime = read_build_schema_mtime(&user_dir, &schema);
+            let time_advanced =
+                cur_build_time.is_some() && cur_build_time != snapshot.last_build_time;
+            let mtime_advanced =
+                cur_mtime.is_some() && cur_mtime != snapshot.build_schema_mtime;
+            if time_advanced || mtime_advanced {
+                build_completed = true;
+                break;
+            }
+            // Fallback when neither baseline existed yet.
+            if tick >= 15
+                && snapshot.last_build_time.is_none()
+                && snapshot.build_schema_mtime.is_none()
+                && fcitx5_list_has_schema(&schema)
+            {
+                build_completed = true;
+                break;
+            }
+        }
+
+        // Wait for fcitx5-rime's async deploy-success notification (`updateAppOptions()` ->
+        // `releaseAllSession(false)`) to finish on Fcitx5's main loop before creating a session.
+        if build_completed {
+            std::thread::sleep(std::time::Duration::from_millis(600));
+        }
+
+        // Phase 2: Re-write `user.yaml` switch options in case `finalize()` during deploy
+        // flushed stale in-memory values before maintenance finished.
+        if !user_yaml_updates.is_empty() {
+            if let Err(e) =
+                crate::core::patch::save_user_yaml_options(&user_dir, &user_yaml_updates)
+            {
+                eprintln!("{e}");
+            }
+        }
+
+        // Phase 3: Reset runtime state so `fcitx5-rime`'s pre-deploy `savedOptions_` cannot
+        // override newly deployed defaults.
+        if reset_runtime_switches && fcitx5_can_restart() {
+            fcitx5_restart();
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+
+        for _ in 0..30 {
             if fcitx5_list_has_schema(&schema) {
                 fcitx5_set_schema(&schema);
                 if fcitx5_get_current_schema().as_deref() == Some(schema.as_str()) {
@@ -402,9 +485,55 @@ pub fn apply_schema_after_deploy(
                     return;
                 }
             }
-            std::thread::sleep(std::time::Duration::from_millis(300));
+            std::thread::sleep(std::time::Duration::from_millis(250));
         }
     });
+}
+
+fn fcitx5_can_restart() -> bool {
+    let Ok(out) = Command::new("busctl")
+        .args([
+            "--user",
+            "call",
+            "org.fcitx.Fcitx5",
+            "/controller",
+            "org.fcitx.Fcitx.Controller1",
+            "CanRestart",
+        ])
+        .output()
+    else {
+        return false;
+    };
+    out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "b true"
+}
+
+fn fcitx5_restart() {
+    let ok = Command::new("busctl")
+        .args([
+            "--user",
+            "call",
+            "org.fcitx.Fcitx5",
+            "/controller",
+            "org.fcitx.Fcitx.Controller1",
+            "Restart",
+        ])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !ok {
+        let _ = Command::new("gdbus")
+            .args([
+                "call",
+                "--session",
+                "--dest",
+                "org.fcitx.Fcitx5",
+                "--object-path",
+                "/controller",
+                "--method",
+                "org.fcitx.Fcitx.Controller1.Restart",
+            ])
+            .output();
+    }
 }
 
 fn fcitx5_get_current_schema() -> Option<String> {

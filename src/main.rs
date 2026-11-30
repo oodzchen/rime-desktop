@@ -27,11 +27,11 @@ use crate::core::patch::{
 };
 use crate::core::schema::{scan_schemas, schema_file_exists, SchemaEntry};
 use crate::platform::{
-    apply_schema_after_deploy, deploy_profile, detect_cjk_font_family, detect_profiles,
-    expand_user_path, load_saved_app_config, open_file_in_default_editor, open_url_in_browser,
-    platform_display_name, platform_rime_download_links, query_active_schema_runtime,
-    resolve_profile_for_dir, save_app_config, FrontendKind, NetworkSettings, RimeProfile,
-    SavedAppConfig,
+    apply_schema_after_deploy, capture_deploy_snapshot, deploy_profile, detect_cjk_font_family,
+    detect_profiles, expand_user_path, load_saved_app_config, open_file_in_default_editor,
+    open_url_in_browser, platform_display_name, platform_rime_download_links,
+    query_active_schema_runtime, resolve_profile_for_dir, save_app_config, FrontendKind,
+    NetworkSettings, RimeProfile, SavedAppConfig,
 };
 use slint::platform::Key;
 use slint::{Model, ModelRc, SharedString, VecModel};
@@ -47,6 +47,8 @@ struct PersistResult {
     profile: RimeProfile,
     reapply_schema: Option<String>,
     ascii_mode_override: Option<bool>,
+    user_yaml_updates: Vec<(String, bool)>,
+    reset_runtime_switches: bool,
 }
 
 enum PackageWorkerEvent {
@@ -546,6 +548,12 @@ impl AppState {
             self.existing_custom_raw = Some(content);
         }
 
+        let all_switch_updates = if !active_schema.is_empty() {
+            self.config.switches.all_user_yaml_updates()
+        } else {
+            Vec::new()
+        };
+
         if (hints_changed || switches_changed) && !active_schema.is_empty() {
             let schema_custom_name = format!("{active_schema}.custom.yaml");
             let existing_schema_raw =
@@ -564,15 +572,11 @@ impl AppState {
                 &switch_resets,
             );
             save_yaml_with_backup(&profile.user_dir, &schema_custom_name, &schema_yaml)?;
+        }
 
-            if switches_changed {
-                let mut user_updates = Vec::new();
-                for (binding, enabled) in &modified_switches {
-                    user_updates.extend(binding.user_yaml_updates(*enabled));
-                }
-                if let Err(e) = save_user_yaml_options(&profile.user_dir, &user_updates) {
-                    eprintln!("{e}");
-                }
+        if !all_switch_updates.is_empty() {
+            if let Err(e) = save_user_yaml_options(&profile.user_dir, &all_switch_updates) {
+                eprintln!("{e}");
             }
         }
 
@@ -622,13 +626,11 @@ impl AppState {
         self.initial_switches = self.config.switches.clone();
         self.config.schema_modified = false;
 
-        let reapply_schema =
-            if (schema_changed || switches_changed || advanced_written) && !active_schema.is_empty()
-            {
-                Some(active_schema)
-            } else {
-                None
-            };
+        let reapply_schema = if !active_schema.is_empty() {
+            Some(active_schema)
+        } else {
+            None
+        };
         let ascii_mode_override = if reapply_schema.is_some()
             && self.config.switches.ascii_mode.supported
         {
@@ -636,11 +638,15 @@ impl AppState {
         } else {
             None
         };
+        let reset_runtime_switches =
+            switches_changed || schema_changed || advanced_written || !all_switch_updates.is_empty();
 
         Ok(PersistResult {
             profile,
             reapply_schema,
             ascii_mode_override,
+            user_yaml_updates: all_switch_updates,
+            reset_runtime_switches,
         })
     }
 }
@@ -1455,10 +1461,22 @@ fn main() -> Result<(), slint::PlatformError> {
             };
             match res {
                 Ok(r) => {
+                    let deploy_snapshot = r
+                        .reapply_schema
+                        .as_deref()
+                        .map(|s| capture_deploy_snapshot(&r.profile.user_dir, s))
+                        .unwrap_or_default();
                     if let Err(e) = deploy_profile(&r.profile) {
                         eprintln!("{e}");
                     } else if let Some(schema_id) = r.reapply_schema {
-                        apply_schema_after_deploy(&r.profile, &schema_id, r.ascii_mode_override);
+                        apply_schema_after_deploy(
+                            &r.profile,
+                            &schema_id,
+                            r.ascii_mode_override,
+                            deploy_snapshot,
+                            r.user_yaml_updates,
+                            r.reset_runtime_switches,
+                        );
                     }
                 }
                 Err(e) => eprintln!("{e}"),

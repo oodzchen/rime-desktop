@@ -1,6 +1,6 @@
 [package]
 name = "rime-desktop"
-version = "0.6.4"
+version = "0.6.5"
 edition = "2024"
 authors = ["Kholin"]
 description = "Lightweight cross-platform visual configuration manager for the Rime input method engine"
