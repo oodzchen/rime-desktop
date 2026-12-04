@@ -1,0 +1,222 @@
+import { Palette, VerticalBox } from "std-widgets.slint";
+import { Theme } from "../types.slint";
+
+export component NavItem inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 36px;
+    border-radius: 6px;
+    background: active ? Palette.accent-background : (touch.has-hover ? Palette.alternate-background : transparent);
+
+    touch := TouchArea {
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 10px;
+        spacing: 8px;
+
+        Text {
+            text: root.label;
+            color: active ? Palette.accent-foreground : Palette.foreground;
+            font-weight: active ? 600 : 400;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+        }
+    }
+}
+
+export component KeyCaptureButton inherits FocusScope {
+    in property <string> value: "";
+    in property <string> placeholder: "点击捕获按键";
+    in-out property <bool> capturing: false;
+    callback key-captured(string, bool, bool, bool, bool);
+
+    height: Theme.control-height;
+
+    changed has-focus => {
+        if (!self.has-focus && self.capturing) {
+            self.capturing = false;
+        }
+    }
+
+    key-pressed(event) => {
+        if (self.capturing) {
+            self.key-captured(
+                event.text,
+                event.modifiers.control,
+                event.modifiers.shift,
+                event.modifiers.alt,
+                event.modifiers.meta,
+            );
+            return accept;
+        }
+        return reject;
+    }
+
+    Rectangle {
+        height: Theme.control-height;
+        border-radius: 4px;
+        border-width: 1px;
+        border-color: root.capturing ? Palette.accent-background : Palette.border;
+        background: root.capturing
+            ? Palette.accent-background
+            : (capture-touch.has-hover ? Palette.alternate-background : Palette.background);
+
+        capture-touch := TouchArea {
+            clicked => {
+                if (root.capturing) {
+                    root.capturing = false;
+                } else {
+                    root.capturing = true;
+                    root.focus();
+                }
+            }
+        }
+
+        Text {
+            text: root.capturing
+                ? "请按下按键..."
+                : (root.value != "" ? root.value : root.placeholder);
+            color: root.capturing ? Palette.accent-foreground : Palette.foreground;
+            font-weight: (root.capturing || root.value != "") ? 600 : 400;
+            opacity: (!root.capturing && root.value == "") ? 0.65 : 1.0;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component RadioOption inherits TouchArea {
+    in property <string> label;
+    in property <bool> selected: false;
+
+    height: Theme.control-height;
+    width: content.preferred-width + 8px;
+
+    content := HorizontalLayout {
+        spacing: 7px;
+        alignment: start;
+
+        VerticalLayout {
+            alignment: center;
+
+            Rectangle {
+                width: 16px;
+                height: 16px;
+                border-radius: 8px;
+                border-width: root.selected ? 2px : 1.5px;
+                border-color: root.selected ? Palette.accent-background : Palette.border;
+                background: Palette.background;
+
+                if root.selected : Rectangle {
+                    x: 4px;
+                    y: 4px;
+                    width: 8px;
+                    height: 8px;
+                    border-radius: 4px;
+                    background: Palette.accent-background;
+                }
+            }
+        }
+
+        Text {
+            text: root.label;
+            vertical-alignment: center;
+            color: Palette.foreground;
+        }
+    }
+}
+
+export component BinaryRadio inherits HorizontalLayout {
+    in property <string> label-a;
+    in property <string> label-b;
+    in property <bool> selected-b: false;
+    callback changed(bool);
+
+    height: Theme.control-height;
+    spacing: 24px;
+    alignment: start;
+
+    RadioOption {
+        label: root.label-a;
+        selected: !root.selected-b;
+        clicked => {
+            if (root.selected-b) {
+                root.changed(false);
+            }
+        }
+    }
+
+    RadioOption {
+        label: root.label-b;
+        selected: root.selected-b;
+        clicked => {
+            if (!root.selected-b) {
+                root.changed(true);
+            }
+        }
+    }
+}
+
+export component FormRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <length> label-width: 220px;
+    in property <length> row-spacing: 12px;
+
+    height: Theme.control-height;
+    spacing: root.row-spacing;
+
+    Text {
+        text: root.label;
+        width: root.label-width;
+        vertical-alignment: center;
+    }
+
+    @children
+}
+
+export component ModalDialog inherits Rectangle {
+    in property <length> dialog-width: 520px;
+    callback close();
+
+    x: 0px;
+    y: 0px;
+    width: 100%;
+    height: 100%;
+    background: #00000066;
+
+    TouchArea {
+        clicked => { root.close(); }
+    }
+
+    VerticalLayout {
+        alignment: center;
+
+        HorizontalLayout {
+            alignment: center;
+
+            Rectangle {
+                width: root.dialog-width;
+                border-radius: 10px;
+                border-width: 1px;
+                border-color: Theme.subtle-border;
+                background: Palette.background;
+                drop-shadow-blur: 24px;
+                drop-shadow-color: #00000044;
+
+                TouchArea {}
+
+                VerticalBox {
+                    padding: 20px;
+                    spacing: 14px;
+
+                    @children
+                }
+            }
+        }
+    }
+}

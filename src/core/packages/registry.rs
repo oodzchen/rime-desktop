@@ -28,9 +28,9 @@ impl PackageSource {
 
     pub fn recipe_label(&self) -> String {
         match self {
-            PackageSource::GitHubRecipe { recipe_path, .. } => recipe_path
-                .clone()
-                .unwrap_or_else(|| "all".to_string()),
+            PackageSource::GitHubRecipe { recipe_path, .. } => {
+                recipe_path.clone().unwrap_or_else(|| "all".to_string())
+            }
             PackageSource::GitHubReleaseAsset { asset_pattern, .. } => asset_pattern.clone(),
         }
     }
@@ -56,8 +56,7 @@ impl PackageSource {
                 }
                 if !args.is_empty() {
                     out.push(':');
-                    let pairs: Vec<String> =
-                        args.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                    let pairs: Vec<String> = args.iter().map(|(k, v)| format!("{k}={v}")).collect();
                     out.push_str(&pairs.join(","));
                 }
                 out
@@ -156,7 +155,8 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             id: "rime-ice-grammar".to_string(),
             name: "万象语法模型".to_string(),
             category: "语法模型".to_string(),
-            description: "万象中文八股文语言模型（wanxiang-lts-zh-hans.gram），提升长句整句准确率".to_string(),
+            description: "万象中文八股文语言模型（wanxiang-lts-zh-hans.gram），提升长句整句准确率"
+                .to_string(),
             source: PackageSource::GitHubReleaseAsset {
                 repo: "amzxyz/RIME-LMDG".to_string(),
                 release_tag: Some("LTS".to_string()),
@@ -189,14 +189,18 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             id: "rime/rime-double-pinyin".to_string(),
             name: "双拼方案集（官方）".to_string(),
             category: "官方方案".to_string(),
-            description: "Rime 官方双拼系列（自然码、小鹤、微软、智能 ABC、搜狗、紫光）".to_string(),
+            description: "Rime 官方双拼系列（自然码、小鹤、微软、智能 ABC、搜狗、紫光）"
+                .to_string(),
             source: PackageSource::GitHubRecipe {
                 repo: "rime/rime-double-pinyin".to_string(),
                 branch: None,
                 recipe_path: None,
                 args: Vec::new(),
             },
-            detect_markers: &[&["double_pinyin.schema.yaml"], &["double_pinyin_flypy.schema.yaml"]],
+            detect_markers: &[
+                &["double_pinyin.schema.yaml"],
+                &["double_pinyin_flypy.schema.yaml"],
+            ],
             dependencies: &["rime/rime-luna-pinyin"],
             is_base_distribution: false,
         },
@@ -255,9 +259,10 @@ pub enum DetectedPackageScope {
 }
 
 pub fn is_locally_installed(user_dir: &Path, entry: &CatalogEntry) -> bool {
-    entry.detect_markers.iter().any(|group| {
-        !group.is_empty() && group.iter().all(|rel| user_dir.join(rel).is_file())
-    })
+    entry
+        .detect_markers
+        .iter()
+        .any(|group| !group.is_empty() && group.iter().all(|rel| user_dir.join(rel).is_file()))
 }
 
 /// Checks if a package's marker files exist across `user_dir` or any `shared_dirs`.
@@ -269,8 +274,7 @@ pub fn is_installed_in_dirs(
     entry.detect_markers.iter().any(|group| {
         !group.is_empty()
             && group.iter().all(|rel| {
-                user_dir.join(rel).is_file()
-                    || shared_dirs.iter().any(|d| d.join(rel).is_file())
+                user_dir.join(rel).is_file() || shared_dirs.iter().any(|d| d.join(rel).is_file())
             })
     })
 }
@@ -300,7 +304,8 @@ pub fn detect_local_packages(
     catalog
         .iter()
         .filter_map(|entry| {
-            detect_package_scope(user_dir, shared_dirs, entry).map(|scope| (entry.id.clone(), scope))
+            detect_package_scope(user_dir, shared_dirs, entry)
+                .map(|scope| (entry.id.clone(), scope))
         })
         .collect()
 }
@@ -355,7 +360,10 @@ fn parse_args_segment(raw: &str) -> Result<Vec<(String, String)>, String> {
 pub fn parse_custom_spec(raw: &str) -> Result<CatalogEntry, String> {
     let mut input = raw.trim();
     if input.is_empty() {
-        return Err("请输入配方标识符（例如 owner/repo 或 iDvel/rime-ice:others/recipes/cn_dicts）".to_string());
+        return Err(
+            "请输入配方标识符（例如 owner/repo 或 iDvel/rime-ice:others/recipes/cn_dicts）"
+                .to_string(),
+        );
     }
 
     if let Some(rest) = input
@@ -496,7 +504,10 @@ mod tests {
         let url = parse_custom_spec("https://github.com/Mintimate/oh-my-rime.git/").unwrap();
         assert_eq!(url.id, "Mintimate/oh-my-rime");
 
-        let sub = parse_custom_spec("iDvel/rime-ice@main:others/recipes/config:schema=double_pinyin_flypy").unwrap();
+        let sub = parse_custom_spec(
+            "iDvel/rime-ice@main:others/recipes/config:schema=double_pinyin_flypy",
+        )
+        .unwrap();
         assert_eq!(sub.id, "iDvel/rime-ice:others/recipes/config");
         assert_eq!(
             sub.source,
@@ -561,7 +572,11 @@ mod tests {
             "schema:\n  schema_id: luna_pinyin\n",
         )
         .unwrap();
-        std::fs::write(user_dir.join("luna_pinyin.dict.yaml"), "name: luna_pinyin\n").unwrap();
+        std::fs::write(
+            user_dir.join("luna_pinyin.dict.yaml"),
+            "name: luna_pinyin\n",
+        )
+        .unwrap();
 
         let catalog = builtin_catalog();
         let detected = detect_local_packages(&user_dir, &[shared_dir], &catalog);

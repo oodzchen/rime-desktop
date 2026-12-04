@@ -1,0 +1,134 @@
+import { Button, ComboBox, GroupBox, ListView, VerticalBox } from "std-widgets.slint";
+import { KeyCaptureButton } from "../components/common.slint";
+import { KeysState, Theme } from "../types.slint";
+
+export component KeysView inherits VerticalBox {
+    padding: 16px;
+    spacing: 14px;
+
+    Text {
+        text: "快捷键绑定";
+        font-size: 15px;
+        font-weight: 700;
+        vertical-stretch: 0;
+    }
+
+    // 紧凑型添加自定义快捷键表单
+    GroupBox {
+        title: "添加自定义快捷键";
+        vertical-stretch: 0;
+
+        HorizontalLayout {
+            height: Theme.control-height;
+            spacing: 8px;
+
+            ComboBox {
+                width: 130px;
+                height: Theme.control-height;
+                model: KeysState.when-options;
+                current-index <=> KeysState.new-binding-when-index;
+            }
+
+            KeyCaptureButton {
+                horizontal-stretch: 1;
+                min-width: 140px;
+                value: KeysState.new-binding-accept;
+                capturing <=> KeysState.capturing-key;
+                key-captured(t, c, s, a, m) => {
+                    KeysState.key-captured(t, c, s, a, m);
+                }
+            }
+
+            ComboBox {
+                width: 105px;
+                height: Theme.control-height;
+                model: KeysState.action-kind-options;
+                current-index <=> KeysState.new-binding-action-kind-index;
+                selected(_) => {
+                    KeysState.action-kind-changed(KeysState.new-binding-action-kind-index);
+                }
+            }
+
+            ComboBox {
+                horizontal-stretch: 1;
+                min-width: 140px;
+                height: Theme.control-height;
+                model: KeysState.target-value-options;
+                current-index <=> KeysState.new-binding-target-index;
+            }
+
+            Button {
+                height: Theme.control-height;
+                text: "添加";
+                primary: true;
+                clicked => { KeysState.add-custom-binding(); }
+            }
+        }
+    }
+
+    // 已添加规则列表
+    ListView {
+        vertical-stretch: 1;
+
+        for rule[idx] in KeysState.key-bindings : Rectangle {
+            height: 48px;
+            background: transparent;
+
+            HorizontalLayout {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height - 1px;
+                padding-left: 6px;
+                padding-right: 6px;
+                spacing: 10px;
+
+                Text {
+                    text: rule.when_label;
+                    width: 115px;
+                    font-size: 12px;
+                    opacity: 0.75;
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    text: rule.accept;
+                    width: 170px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    text: "→";
+                    width: 24px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    text: rule.action_label;
+                    horizontal-stretch: 1;
+                    vertical-alignment: center;
+                }
+
+                VerticalLayout {
+                    alignment: center;
+
+                    Button {
+                        height: Theme.control-height;
+                        text: "删除";
+                        clicked => { KeysState.remove-binding(idx); }
+                    }
+                }
+            }
+
+            if idx + 1 < KeysState.key-bindings.length : Rectangle {
+                x: 6px;
+                y: parent.height - 1px;
+                width: parent.width - 12px;
+                height: 1px;
+                background: Theme.subtle-border;
+            }
+        }
+    }
+}

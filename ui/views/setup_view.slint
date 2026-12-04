@@ -1,0 +1,227 @@
+import { Button, ComboBox, LineEdit, Palette, VerticalBox } from "std-widgets.slint";
+import { SetupState, Theme } from "../types.slint";
+
+export component SetupView inherits Rectangle {
+    background: Palette.background;
+
+    VerticalLayout {
+        alignment: center;
+
+        HorizontalLayout {
+            alignment: center;
+
+            VerticalBox {
+                width: 520px;
+                padding: 16px;
+                spacing: 16px;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+
+                    Text {
+                        text: "裘钟";
+                        font-size: 20px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+
+                    Text {
+                        text: "Rime Desktop";
+                        font-size: 13px;
+                        opacity: 0.58;
+                        vertical-alignment: center;
+                    }
+                }
+
+                if !SetupState.has-detected-profiles && !SetupState.setup-manual-mode : VerticalLayout {
+                    spacing: 14px;
+
+                    Text {
+                        text: "未检测到 Rime 输入法";
+                        font-size: 15px;
+                        font-weight: 600;
+                    }
+
+                    Text {
+                        text: "未在当前 " + SetupState.platform-name + " 系统中识别到已存在的 Rime 配置目录。请先下载并安装对应的 Rime 输入法（安装完成后启用一次输入法以生成配置目录），再回来重新检测或重新打开本应用进行配置。";
+                        font-size: 13px;
+                        opacity: 0.78;
+                        wrap: word-wrap;
+                    }
+
+                    VerticalLayout {
+                        spacing: 8px;
+
+                        for link in SetupState.rime-download-links : Rectangle {
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: Theme.subtle-border;
+                            background: link-touch.has-hover ? Palette.alternate-background : transparent;
+
+                            link-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { SetupState.open-download-url(link.url); }
+                            }
+
+                            HorizontalLayout {
+                                padding: 12px;
+                                spacing: 12px;
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 4px;
+
+                                    Text {
+                                        text: link.name;
+                                        font-size: 13px;
+                                        font-weight: 600;
+                                    }
+
+                                    Text {
+                                        text: link.description;
+                                        font-size: 12px;
+                                        opacity: 0.72;
+                                        wrap: word-wrap;
+                                    }
+
+                                    Text {
+                                        text: link.url;
+                                        font-size: 12px;
+                                        color: Theme.link-color(link-touch.has-hover);
+                                    }
+                                }
+
+                                Text {
+                                    text: "前往下载 ↗";
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                    color: Theme.link-color(link-touch.has-hover);
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+
+                    if SetupState.setup-error != "" : Text {
+                        text: SetupState.setup-error;
+                        font-size: 12px;
+                        color: Theme.error-color;
+                        wrap: word-wrap;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        padding-top: 6px;
+
+                        Button {
+                            height: Theme.control-height;
+                            text: "手动指定目录";
+                            clicked => {
+                                SetupState.setup-error = "";
+                                SetupState.setup-manual-mode = true;
+                            }
+                        }
+
+                        Rectangle {
+                            horizontal-stretch: 1;
+                        }
+
+                        Button {
+                            height: Theme.control-height;
+                            text: "重新检测";
+                            primary: true;
+                            clicked => { SetupState.redetect-profiles-clicked(); }
+                        }
+                    }
+                }
+
+                if SetupState.has-detected-profiles || SetupState.setup-manual-mode : VerticalLayout {
+                    spacing: 16px;
+
+                    Text {
+                        text: "指定 Rime 配置目录";
+                        font-size: 15px;
+                        font-weight: 600;
+                    }
+
+                    VerticalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: "配置来源：";
+                            font-size: 13px;
+                            font-weight: 600;
+                        }
+                        ComboBox {
+                            height: Theme.control-height;
+                            model: SetupState.preset-labels;
+                            current-index <=> SetupState.selected-preset-index;
+                            selected(_) => {
+                                SetupState.preset-selected(SetupState.selected-preset-index);
+                            }
+                        }
+                    }
+
+                    VerticalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: "Rime 用户配置目录路径：";
+                            font-size: 13px;
+                            font-weight: 600;
+                        }
+                        HorizontalLayout {
+                            height: Theme.control-height;
+                            spacing: 8px;
+
+                            LineEdit {
+                                horizontal-stretch: 1;
+                                height: Theme.control-height;
+                                read-only: !SetupState.is-custom-dir;
+                                placeholder-text: "请输入或选择目录路径";
+                                text <=> SetupState.dir-input;
+                            }
+
+                            if SetupState.is-custom-dir : Button {
+                                height: Theme.control-height;
+                                text: "浏览";
+                                clicked => { SetupState.browse-directory-clicked(); }
+                            }
+                        }
+                    }
+
+                    if SetupState.setup-error != "" : Text {
+                        text: SetupState.setup-error;
+                        font-size: 12px;
+                        color: Theme.error-color;
+                        wrap: word-wrap;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        padding-top: 6px;
+
+                        if !SetupState.has-detected-profiles : Button {
+                            height: Theme.control-height;
+                            text: "返回下载引导";
+                            clicked => {
+                                SetupState.setup-error = "";
+                                SetupState.setup-manual-mode = false;
+                            }
+                        }
+
+                        Rectangle {
+                            horizontal-stretch: 1;
+                        }
+
+                        Button {
+                            height: Theme.control-height;
+                            text: "保存目录并进入设置";
+                            primary: true;
+                            clicked => { SetupState.apply-directory-clicked(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

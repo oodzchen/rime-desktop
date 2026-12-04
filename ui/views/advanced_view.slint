@@ -1,0 +1,311 @@
+import { Button, ComboBox, LineEdit, Palette, ScrollView, SpinBox, VerticalBox } from "std-widgets.slint";
+import { BinaryRadio } from "../components/common.slint";
+import { AdvancedState, ControlKind, Theme } from "../types.slint";
+
+export component AdvancedView inherits VerticalBox {
+    padding: 16px;
+    spacing: 12px;
+
+    HorizontalLayout {
+        spacing: 12px;
+
+        Text {
+            text: "高级配置";
+            font-size: 15px;
+            font-weight: 700;
+            vertical-alignment: center;
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+        }
+
+        if AdvancedState.advanced-summary-text != "" : Text {
+            text: AdvancedState.advanced-summary-text;
+            font-size: 12px;
+            opacity: 0.72;
+            vertical-alignment: center;
+        }
+    }
+
+    Rectangle {
+        border-width: 1px;
+        border-color: Theme.subtle-border;
+        border-radius: 6px;
+        background: Palette.alternate-background;
+        vertical-stretch: 0;
+
+        VerticalLayout {
+            padding: 10px;
+            spacing: 8px;
+
+            HorizontalLayout {
+                height: Theme.control-height;
+                spacing: 8px;
+
+                Text {
+                    text: "配置文件：";
+                    width: 68px;
+                    font-size: 13px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+
+                ComboBox {
+                    horizontal-stretch: 1;
+                    height: Theme.control-height;
+                    model: AdvancedState.advanced-file-options;
+                    current-index <=> AdvancedState.advanced-selected-file-index;
+                    selected(_) => {
+                        AdvancedState.advanced-file-selected(AdvancedState.advanced-selected-file-index);
+                    }
+                }
+
+                Button {
+                    height: Theme.control-height;
+                    text: "重新读取";
+                    clicked => { AdvancedState.advanced-reload-file-clicked(); }
+                }
+
+                Button {
+                    height: Theme.control-height;
+                    text: "打开文件";
+                    clicked => { AdvancedState.advanced-open-file-clicked(); }
+                }
+            }
+
+            HorizontalLayout {
+                height: Theme.control-height;
+                spacing: 8px;
+
+                Text {
+                    text: "筛选字段：";
+                    width: 68px;
+                    font-size: 13px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+
+                LineEdit {
+                    horizontal-stretch: 1;
+                    height: Theme.control-height;
+                    placeholder-text: "输入中文名称、选项文案、YAML 键名或字段值过滤...";
+                    text <=> AdvancedState.advanced-filter-text;
+                    edited(val) => {
+                        AdvancedState.advanced-filter-changed(val);
+                    }
+                }
+            }
+
+            if AdvancedState.advanced-file-path-hint != "" : Text {
+                text: AdvancedState.advanced-file-path-hint;
+                font-size: 11px;
+                opacity: 0.68;
+                wrap: word-wrap;
+            }
+        }
+    }
+
+    if AdvancedState.advanced-status-text != "" : Rectangle {
+        border-radius: 6px;
+        border-width: 1px;
+        border-color: AdvancedState.advanced-status-is-error ? #d9534f : Theme.subtle-border;
+        background: Palette.alternate-background;
+        min-height: 36px;
+
+        HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 10px;
+            padding-top: 6px;
+            padding-bottom: 6px;
+
+            Text {
+                horizontal-stretch: 1;
+                text: AdvancedState.advanced-status-text;
+                font-size: 12px;
+                color: AdvancedState.advanced-status-is-error ? Theme.error-color : Palette.foreground;
+                wrap: word-wrap;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    if AdvancedState.advanced-fields.length == 0 : Rectangle {
+        vertical-stretch: 1;
+        border-width: 1px;
+        border-color: Theme.subtle-border;
+        border-radius: 6px;
+        background: Palette.alternate-background;
+
+        Text {
+            text: "当前配置文件暂无可展示的字段，或尚未创建该自定义文件。\n可点击上方“打开文件”创建并编辑原始 YAML，编辑后点击“重新读取”。";
+            font-size: 13px;
+            opacity: 0.65;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            wrap: word-wrap;
+        }
+    }
+
+    if AdvancedState.advanced-fields.length > 0 : Rectangle {
+        vertical-stretch: 1;
+        border-width: 1px;
+        border-color: Theme.subtle-border;
+        border-radius: 6px;
+        background: Palette.background;
+        clip: true;
+
+        ScrollView {
+            VerticalBox {
+                padding-left: 12px;
+                padding-right: 12px;
+                padding-top: 8px;
+                padding-bottom: 12px;
+                spacing: 0px;
+                alignment: start;
+
+                for row[idx] in AdvancedState.advanced-fields : VerticalLayout {
+                    spacing: 0px;
+
+                    if row.show_section_header : VerticalLayout {
+                        padding-top: idx == 0 ? 4px : 14px;
+                        padding-bottom: 4px;
+                        spacing: 4px;
+
+                        Text {
+                            text: row.section_zh;
+                            font-size: 12px;
+                            font-weight: 700;
+                            opacity: 0.78;
+                        }
+
+                        Rectangle {
+                            height: 1px;
+                            background: Palette.accent-background.transparentize(0.65);
+                        }
+                    }
+
+                    if !row.show_section_header && idx > 0 : Rectangle {
+                        height: 1px;
+                        background: Theme.subtle-border;
+                    }
+
+                    HorizontalLayout {
+                        padding-top: 7px;
+                        padding-bottom: 7px;
+                        spacing: 14px;
+
+                        VerticalLayout {
+                            width: 248px;
+                            alignment: center;
+                            spacing: 3px;
+
+                            HorizontalLayout {
+                                spacing: 6px;
+                                alignment: start;
+
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: row.label_zh;
+                                    font-size: 13px;
+                                    font-weight: 600;
+                                    wrap: word-wrap;
+                                    vertical-alignment: center;
+                                }
+
+                                if row.modified : Rectangle {
+                                    height: 18px;
+                                    width: mod-tag.preferred-width + 10px;
+                                    border-radius: 4px;
+                                    background: Palette.accent-background;
+
+                                    mod-tag := Text {
+                                        text: "已修改";
+                                        font-size: 10px;
+                                        font-weight: 600;
+                                        color: Palette.accent-foreground;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                if row.is_complex_yaml : Rectangle {
+                                    height: 18px;
+                                    width: yaml-tag.preferred-width + 10px;
+                                    border-radius: 4px;
+                                    border-width: 1px;
+                                    border-color: Theme.subtle-border;
+                                    background: Palette.alternate-background;
+
+                                    yaml-tag := Text {
+                                        text: "YAML";
+                                        font-size: 10px;
+                                        opacity: 0.75;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+
+                            Text {
+                                text: row.yaml_key;
+                                font-size: 11px;
+                                opacity: 0.56;
+                                overflow: elide;
+                            }
+                        }
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: center;
+
+                            if row.control_kind == ControlKind.radio : BinaryRadio {
+                                label-a: row.radio_label_a;
+                                label-b: row.radio_label_b;
+                                selected-b: row.radio_selected_b;
+                                changed(sel_b) => {
+                                    AdvancedState.advanced-field-radio-changed(idx, row.yaml_key, sel_b);
+                                }
+                            }
+
+                            if row.control_kind == ControlKind.select : ComboBox {
+                                horizontal-stretch: 1;
+                                height: Theme.control-height;
+                                model: row.select_options;
+                                current-index: row.select_index;
+                                selected(val) => {
+                                    AdvancedState.advanced-field-select-changed(idx, row.yaml_key, val);
+                                }
+                            }
+
+                            if row.control_kind == ControlKind.int : HorizontalLayout {
+                                alignment: start;
+
+                                SpinBox {
+                                    width: 120px;
+                                    height: Theme.control-height;
+                                    minimum: row.int_min;
+                                    maximum: row.int_max;
+                                    value: row.int_value;
+                                    edited(v) => {
+                                        AdvancedState.advanced-field-int-changed(row.yaml_key, v);
+                                    }
+                                }
+                            }
+
+                            if row.control_kind == ControlKind.text : LineEdit {
+                                horizontal-stretch: 1;
+                                height: Theme.control-height;
+                                text: row.value_text;
+                                placeholder-text: row.is_complex_yaml ? "原始 YAML 表达式" : "（空字符串）";
+                                edited(val) => {
+                                    AdvancedState.advanced-field-text-edited(row.yaml_key, val);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

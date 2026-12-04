@@ -1,3 +1,4 @@
+use crate::core::yaml_io::write_atomic;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
@@ -57,20 +58,16 @@ pub fn load_manifest(user_dir: &Path) -> Result<PackageManifest, String> {
 pub fn save_manifest(user_dir: &Path, manifest: &PackageManifest) -> Result<(), String> {
     fs::create_dir_all(user_dir)
         .map_err(|e| format!("创建 Rime 配置目录 {} 失败：{e}", user_dir.display()))?;
-    let body = serde_yaml_ng::to_string(manifest)
-        .map_err(|e| format!("序列化包清单失败：{e}"))?;
+    let body = serde_yaml_ng::to_string(manifest).map_err(|e| format!("序列化包清单失败：{e}"))?;
     let content = format!("# Managed by Rime Desktop\n{body}");
     let target = user_dir.join(MANIFEST_FILENAME);
-    let tmp = user_dir.join(format!(".{MANIFEST_FILENAME}.tmp"));
-    fs::write(&tmp, content).map_err(|e| format!("写入包清单临时文件失败：{e}"))?;
-    fs::rename(&tmp, &target).map_err(|e| format!("保存 {MANIFEST_FILENAME} 失败：{e}"))?;
-    Ok(())
+    write_atomic(&target, &content)
 }
 
 /// Computes lowercase hex SHA-256 digest of a file using streaming reads.
 pub fn sha256_file(path: &Path) -> Result<String, String> {
-    let file = File::open(path)
-        .map_err(|e| format!("打开文件 {} 计算校验和失败：{e}", path.display()))?;
+    let file =
+        File::open(path).map_err(|e| format!("打开文件 {} 计算校验和失败：{e}", path.display()))?;
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];

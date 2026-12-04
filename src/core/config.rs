@@ -1,25 +1,53 @@
-use crate::core::advanced::parse_rime_yaml_lenient;
-use crate::platform::{FrontendKind, RimeProfile};
+use crate::core::types::{FrontendKind, RimeProfile};
+use crate::core::yaml_io::{lookup_patch_path, parse_rime_yaml_lenient};
 use serde_yaml_ng::{Mapping, Value};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const ASCII_SWITCH_ACTIONS: &[&str] = &[
-    "commit_code",
-    "commit_text",
-    "inline_ascii",
-    "clear",
-    "noop",
-    "set_ascii_mode",
-    "unset_ascii_mode",
+pub const ASCII_SWITCH_OPTION_SPECS: &[(&str, &str)] = &[
+    ("commit_code", "提交编码并切英文"),
+    ("commit_text", "提交候选词并切英文"),
+    ("inline_ascii", "临时英文模式"),
+    ("clear", "清除编码并切英文"),
+    ("noop", "不处理"),
+    ("set_ascii_mode", "切换到英文模式"),
+    ("unset_ascii_mode", "切换到中文模式"),
 ];
 
-pub const CAPS_LOCK_ACTIONS: &[&str] = &["clear", "commit_code", "commit_text", "noop"];
+pub const CAPS_LOCK_OPTION_SPECS: &[(&str, &str)] = &[
+    ("clear", "清除编码并切英文"),
+    ("commit_code", "提交编码并切英文"),
+    ("commit_text", "提交候选词并切英文"),
+    ("noop", "不处理"),
+];
 
-pub const KEY_BINDER_WHEN: &[&str] = &["has_menu", "composing", "paging", "always"];
+pub const KEY_BINDER_WHEN_SPECS: &[(&str, &str)] = &[
+    ("has_menu", "有候选菜单时"),
+    ("composing", "输入编码时"),
+    ("paging", "翻页状态时"),
+    ("always", "始终生效"),
+];
 
-pub const KEY_BINDER_ACTION_KINDS: &[&str] = &["send", "toggle", "select"];
+pub const KEY_BINDER_ACTION_KIND_SPECS: &[(&str, &str)] = &[
+    ("send", "发送按键"),
+    ("toggle", "切换开关"),
+    ("select", "切换方案"),
+];
+
+pub const IBUS_COLOR_SCHEMES: &[(&str, &str)] = &[
+    ("", "系统默认无高亮"),
+    ("aqua", "碧水 (aqua)"),
+    ("azure", "青天 (azure)"),
+    ("ink", "墨池 (ink)"),
+    ("luna", "明月 (luna)"),
+];
+
+pub const MIRROR_PRESET_SPECS: &[(&str, &str)] = &[
+    ("", "直连（无镜像）"),
+    ("https://ghfast.top/", "ghfast.top"),
+    ("https://gh-proxy.com/", "gh-proxy.com"),
+];
 
 pub const SEND_TARGETS: &[(&str, &str)] = &[
     ("Page_Up", "上一页"),
@@ -61,10 +89,7 @@ pub const TOGGLE_TARGETS: &[(&str, &str)] = &[
     ("simplification", "繁简转换"),
 ];
 
-pub const SELECT_TARGETS: &[(&str, &str)] = &[
-    (".next", "下一个方案"),
-    (".prev", "上一个方案"),
-];
+pub const SELECT_TARGETS: &[(&str, &str)] = &[(".next", "下一个方案"), (".prev", "上一个方案")];
 
 pub fn targets_for_action_kind(kind: &str) -> &'static [(&'static str, &'static str)] {
     match kind {
@@ -187,10 +212,11 @@ impl SchemaSwitchesState {
             (&self.full_shape, &initial.full_shape),
             (&self.single_char, &initial.single_char),
         ] {
-            if cur.supported && cur.enabled != prev.enabled {
-                if let Some(binding) = &cur.binding {
-                    out.push((binding.clone(), cur.enabled));
-                }
+            if cur.supported
+                && cur.enabled != prev.enabled
+                && let Some(binding) = &cur.binding
+            {
+                out.push((binding.clone(), cur.enabled));
             }
         }
         out
@@ -208,10 +234,10 @@ impl SchemaSwitchesState {
             &self.full_shape,
             &self.single_char,
         ] {
-            if cur.supported {
-                if let Some(binding) = &cur.binding {
-                    out.extend(binding.user_yaml_updates(cur.enabled));
-                }
+            if cur.supported
+                && let Some(binding) = &cur.binding
+            {
+                out.extend(binding.user_yaml_updates(cur.enabled));
             }
         }
         out
@@ -354,9 +380,26 @@ impl RimeConfigState {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct SchemaSettings {
+    pub show_spelling_hints: bool,
+    pub switches: SchemaSwitchesState,
+}
+
+#[derive(Debug, Clone)]
+pub struct EffectiveConfigBundle {
+    pub config: RimeConfigState,
+    pub existing_custom_raw: Option<String>,
+}
+
 /// Loads effective static Rime configuration by layering `default.custom.yaml`'s `patch:`
-/// on top of `default.yaml`, plus active schema's spelling-hint setting.
-pub fn load_effective_config(user_dir: &Path, shared_dirs: &[PathBuf]) -> RimeConfigState {
+/// on top of `default.yaml`, plus active schema's spelling-hint and switch settings.
+/// Reads `default.custom.yaml` and `user.yaml` once and optionally prefers `runtime_active_schema`.
+pub fn load_effective_config_bundle(
+    user_dir: &Path,
+    shared_dirs: &[PathBuf],
+    runtime_active_schema: Option<&str>,
+) -> EffectiveConfigBundle {
     let mut state = RimeConfigState::default();
 
     if let Some(default_val) = read_default_yaml(user_dir, shared_dirs) {
@@ -364,76 +407,95 @@ pub fn load_effective_config(user_dir: &Path, shared_dirs: &[PathBuf]) -> RimeCo
     }
 
     let custom_path = user_dir.join("default.custom.yaml");
-    if let Ok(raw) = fs::read_to_string(&custom_path) {
-        if let Ok(custom_val) = serde_yaml_ng::from_str::<Value>(&raw) {
-            if let Some(patch) = custom_val.get("patch").and_then(Value::as_mapping) {
-                apply_patch(&mut state, patch);
-            }
-        }
+    let existing_custom_raw = fs::read_to_string(&custom_path).ok();
+    if let Some(raw) = existing_custom_raw.as_deref()
+        && let Ok(custom_val) = parse_rime_yaml_lenient(raw)
+        && let Some(patch) = custom_val.get("patch").and_then(Value::as_mapping)
+    {
+        apply_patch(&mut state, patch);
     }
 
-    if let Some(prev) = read_previously_selected_schema(user_dir) {
+    let user_yaml = read_user_yaml_data(user_dir);
+    if let Some(live) = runtime_active_schema.filter(|s| !s.is_empty()) {
+        state.active_schema = live.to_string();
+    } else if let Some(prev) = user_yaml.previously_selected_schema {
         state.active_schema = prev;
     } else if let Some(first) = state.schema_list.first() {
         state.active_schema = first.clone();
     }
 
     if !state.active_schema.is_empty() {
-        state.show_spelling_hints =
-            load_spelling_hints(user_dir, shared_dirs, &state.active_schema);
-        state.switches = load_schema_switches(user_dir, shared_dirs, &state.active_schema);
+        let settings = load_schema_settings_with_user_opts(
+            user_dir,
+            shared_dirs,
+            &state.active_schema,
+            &user_yaml.options,
+        );
+        state.show_spelling_hints = settings.show_spelling_hints;
+        state.switches = settings.switches;
     }
 
     state.page_size = state.page_size.clamp(1, 10);
-    state
+    EffectiveConfigBundle {
+        config: state,
+        existing_custom_raw,
+    }
+}
+
+/// Loads effective static Rime configuration by layering `default.custom.yaml`'s `patch:`
+/// on top of `default.yaml`, plus active schema's spelling-hint setting.
+pub fn load_effective_config(user_dir: &Path, shared_dirs: &[PathBuf]) -> RimeConfigState {
+    load_effective_config_bundle(user_dir, shared_dirs, None).config
+}
+
+/// Loads both spelling-hint setting and default switches for `schema_id` in a single I/O pass.
+pub fn load_schema_settings(
+    user_dir: &Path,
+    shared_dirs: &[PathBuf],
+    schema_id: &str,
+) -> SchemaSettings {
+    let user_yaml = read_user_yaml_data(user_dir);
+    load_schema_settings_with_user_opts(user_dir, shared_dirs, schema_id, &user_yaml.options)
 }
 
 /// Reads effective candidate spelling-hint setting (`translator/spelling_hints` &
 /// `translator/always_show_comments`) for a specific schema.
+#[allow(dead_code)]
 pub fn load_spelling_hints(user_dir: &Path, shared_dirs: &[PathBuf], schema_id: &str) -> bool {
-    let mut show_hints = true;
+    load_schema_settings_with_user_opts(user_dir, shared_dirs, schema_id, &HashMap::new())
+        .show_spelling_hints
+}
 
-    if let Some(schema_doc) = read_schema_yaml(user_dir, shared_dirs, schema_id) {
-        if let Some(translator) = schema_doc.get("translator").and_then(Value::as_mapping) {
-            if let Some(hints) = translator
-                .get(Value::String("spelling_hints".into()))
-                .and_then(Value::as_i64)
-            {
-                show_hints = hints > 0;
-            }
-            if let Some(always) = translator
-                .get(Value::String("always_show_comments".into()))
-                .and_then(Value::as_bool)
-            {
-                if !always {
-                    show_hints = false;
-                }
-            }
-        }
-    }
+#[derive(Default)]
+struct UserYamlData {
+    previously_selected_schema: Option<String>,
+    options: HashMap<String, bool>,
+}
 
-    let custom_path = user_dir.join(format!("{schema_id}.custom.yaml"));
-    if let Ok(raw) = fs::read_to_string(&custom_path) {
-        if let Ok(doc) = serde_yaml_ng::from_str::<Value>(&raw) {
-            if let Some(patch) = doc.get("patch").and_then(Value::as_mapping) {
-                if let Some(hints) = lookup_patch_path(patch, &["translator", "spelling_hints"])
-                    .and_then(Value::as_i64)
-                {
-                    show_hints = hints > 0;
-                }
-                if let Some(always) =
-                    lookup_patch_path(patch, &["translator", "always_show_comments"])
-                        .and_then(Value::as_bool)
-                {
-                    if !always {
-                        show_hints = false;
-                    }
-                }
+fn read_user_yaml_data(user_dir: &Path) -> UserYamlData {
+    let mut data = UserYamlData::default();
+    let Ok(raw) = fs::read_to_string(user_dir.join("user.yaml")) else {
+        return data;
+    };
+    let Ok(doc) = parse_rime_yaml_lenient(&raw) else {
+        return data;
+    };
+    let Some(var) = doc.get("var") else {
+        return data;
+    };
+    data.previously_selected_schema = var
+        .get("previously_selected_schema")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(opts) = var.get("option").and_then(Value::as_mapping) {
+        for (k, v) in opts {
+            if let (Some(name), Some(val)) = (k.as_str(), v.as_bool()) {
+                data.options.insert(name.to_string(), val);
             }
         }
     }
-
-    show_hints
+    data
 }
 
 #[derive(Clone, Copy)]
@@ -461,11 +523,12 @@ fn read_schema_raw(user_dir: &Path, shared_dirs: &[PathBuf], schema_id: &str) ->
     None
 }
 
-fn extract_switches_sequence(raw: &str) -> Option<Vec<Value>> {
-    if let Ok(doc) = serde_yaml_ng::from_str::<Value>(raw) {
-        if let Some(seq) = doc.get("switches").and_then(Value::as_sequence) {
-            return Some(seq.clone());
-        }
+fn extract_switches_from_doc_or_raw(doc: Option<&Value>, raw: &str) -> Option<Vec<Value>> {
+    if let Some(seq) = doc
+        .and_then(|d| d.get("switches"))
+        .and_then(Value::as_sequence)
+    {
+        return Some(seq.clone());
     }
 
     // Fallback: isolate the top-level `switches:` block if unrelated sections fail to parse.
@@ -495,34 +558,15 @@ fn extract_switches_sequence(raw: &str) -> Option<Vec<Value>> {
     if !in_switches {
         return None;
     }
-    let doc: Value = serde_yaml_ng::from_str(&block).ok()?;
-    doc.get("switches").and_then(Value::as_sequence).cloned()
-}
-
-fn read_user_yaml_options(user_dir: &Path) -> HashMap<String, bool> {
-    let mut map = HashMap::new();
-    let Ok(raw) = fs::read_to_string(user_dir.join("user.yaml")) else {
-        return map;
-    };
-    let Ok(doc) = serde_yaml_ng::from_str::<Value>(&raw) else {
-        return map;
-    };
-    if let Some(opts) = doc
-        .get("var")
-        .and_then(|v| v.get("option"))
-        .and_then(Value::as_mapping)
-    {
-        for (k, v) in opts {
-            if let (Some(name), Some(val)) = (k.as_str(), v.as_bool()) {
-                map.insert(name.to_string(), val);
-            }
-        }
-    }
-    map
+    let parsed = parse_rime_yaml_lenient(&block).ok()?;
+    parsed.get("switches").and_then(Value::as_sequence).cloned()
 }
 
 fn classify_switch_item(idx: usize, item: &Mapping) -> Option<(SwitchSlot, SchemaSwitchBinding)> {
-    if let Some(name) = item.get(Value::String("name".into())).and_then(Value::as_str) {
+    if let Some(name) = item
+        .get(Value::String("name".into()))
+        .and_then(Value::as_str)
+    {
         let name = name.trim();
         let (slot, off_reset, on_reset) = match name {
             "ascii_mode" => (SwitchSlot::AsciiMode, 0, 1),
@@ -578,10 +622,8 @@ fn classify_switch_item(idx: usize, item: &Mapping) -> Option<(SwitchSlot, Schem
     None
 }
 
-fn extract_included_schema_id(raw: &str) -> Option<String> {
-    let doc = serde_yaml_ng::from_str::<Value>(raw).ok();
+fn extract_included_schema_id(doc: Option<&Value>, raw: &str) -> Option<String> {
     let inc = doc
-        .as_ref()
         .and_then(|d| d.get("__include"))
         .and_then(Value::as_str)
         .map(str::trim)
@@ -609,22 +651,18 @@ fn collect_inline_resets_from_map(map: &Mapping, out: &mut HashMap<usize, i32>) 
         let Some(key_str) = k.as_str() else {
             continue;
         };
-        if let Some(rest) = key_str.strip_prefix("switches/@") {
-            if let Some(idx_str) = rest.strip_suffix("/reset") {
-                if let (Ok(idx), Some(n)) = (idx_str.parse::<usize>(), v.as_i64()) {
-                    out.insert(idx, n as i32);
-                }
-            }
+        if let Some(rest) = key_str.strip_prefix("switches/@")
+            && let Some(idx_str) = rest.strip_suffix("/reset")
+            && let (Ok(idx), Some(n)) = (idx_str.parse::<usize>(), v.as_i64())
+        {
+            out.insert(idx, n as i32);
         }
     }
 }
 
-fn extract_inline_switch_resets(raw: &str) -> HashMap<usize, i32> {
+fn extract_inline_switch_resets(doc: Option<&Value>) -> HashMap<usize, i32> {
     let mut out = HashMap::new();
-    let Ok(doc) = serde_yaml_ng::from_str::<Value>(raw) else {
-        return out;
-    };
-    let Some(patch_val) = doc.get("__patch") else {
+    let Some(patch_val) = doc.and_then(|d| d.get("__patch")) else {
         return out;
     };
     match patch_val {
@@ -649,14 +687,16 @@ fn read_built_switches_sequence(
     let fname = format!("{schema_id}.schema.yaml");
     let user_built = user_dir.join("build").join(&fname);
     if let Ok(raw) = fs::read_to_string(user_built) {
-        if let Some(seq) = extract_switches_sequence(&raw) {
+        let doc = parse_rime_yaml_lenient(&raw).ok();
+        if let Some(seq) = extract_switches_from_doc_or_raw(doc.as_ref(), &raw) {
             return Some(seq);
         }
     }
     for shared in shared_dirs {
         let p = shared.join("build").join(&fname);
         if let Ok(raw) = fs::read_to_string(p) {
-            if let Some(seq) = extract_switches_sequence(&raw) {
+            let doc = parse_rime_yaml_lenient(&raw).ok();
+            if let Some(seq) = extract_switches_from_doc_or_raw(doc.as_ref(), &raw) {
                 return Some(seq);
             }
         }
@@ -664,171 +704,209 @@ fn read_built_switches_sequence(
     None
 }
 
-fn resolve_schema_switches_tree(
+struct ResolvedSchemaTree {
+    root_doc: Option<Value>,
+    switches_seq: Option<Vec<Value>>,
+    inline_resets: HashMap<usize, i32>,
+}
+
+fn resolve_schema_tree(
     user_dir: &Path,
     shared_dirs: &[PathBuf],
     schema_id: &str,
     depth: usize,
-) -> Option<(Vec<Value>, HashMap<usize, i32>)> {
+) -> ResolvedSchemaTree {
     if depth > 4 {
-        return None;
+        return ResolvedSchemaTree {
+            root_doc: None,
+            switches_seq: None,
+            inline_resets: HashMap::new(),
+        };
     }
+
     if let Some(raw) = read_schema_raw(user_dir, shared_dirs, schema_id) {
-        let inline_resets = extract_inline_switch_resets(&raw);
-        if let Some(seq) = extract_switches_sequence(&raw) {
-            return Some((seq, inline_resets));
+        let doc = parse_rime_yaml_lenient(&raw).ok();
+        let inline_resets = extract_inline_switch_resets(doc.as_ref());
+        if let Some(seq) = extract_switches_from_doc_or_raw(doc.as_ref(), &raw) {
+            return ResolvedSchemaTree {
+                root_doc: doc,
+                switches_seq: Some(seq),
+                inline_resets,
+            };
         }
-        if let Some(parent_id) = extract_included_schema_id(&raw) {
-            if parent_id != schema_id {
-                if let Some((parent_seq, mut parent_resets)) =
-                    resolve_schema_switches_tree(user_dir, shared_dirs, &parent_id, depth + 1)
-                {
-                    parent_resets.extend(inline_resets);
-                    return Some((parent_seq, parent_resets));
-                }
+        if let Some(parent_id) = extract_included_schema_id(doc.as_ref(), &raw)
+            && parent_id != schema_id
+        {
+            let mut parent = resolve_schema_tree(user_dir, shared_dirs, &parent_id, depth + 1);
+            parent.inline_resets.extend(inline_resets);
+            if doc.is_some() {
+                parent.root_doc = doc;
             }
+            return parent;
+        }
+        return ResolvedSchemaTree {
+            root_doc: doc,
+            switches_seq: read_built_switches_sequence(user_dir, shared_dirs, schema_id),
+            inline_resets,
+        };
+    }
+
+    ResolvedSchemaTree {
+        root_doc: None,
+        switches_seq: read_built_switches_sequence(user_dir, shared_dirs, schema_id),
+        inline_resets: HashMap::new(),
+    }
+}
+
+fn load_schema_settings_with_user_opts(
+    user_dir: &Path,
+    shared_dirs: &[PathBuf],
+    schema_id: &str,
+    user_options: &HashMap<String, bool>,
+) -> SchemaSettings {
+    let mut show_hints = true;
+    let tree = resolve_schema_tree(user_dir, shared_dirs, schema_id, 0);
+
+    if let Some(translator) = tree
+        .root_doc
+        .as_ref()
+        .and_then(|d| d.get("translator"))
+        .and_then(Value::as_mapping)
+    {
+        if let Some(hints) = translator.get("spelling_hints").and_then(Value::as_i64) {
+            show_hints = hints > 0;
+        }
+        if let Some(always) = translator
+            .get("always_show_comments")
+            .and_then(Value::as_bool)
+            && !always
+        {
+            show_hints = false;
         }
     }
 
-    read_built_switches_sequence(user_dir, shared_dirs, schema_id)
-        .map(|seq| (seq, HashMap::new()))
+    let custom_patch: Option<Mapping> =
+        fs::read_to_string(user_dir.join(format!("{schema_id}.custom.yaml")))
+            .ok()
+            .and_then(|s| parse_rime_yaml_lenient(&s).ok())
+            .and_then(|doc| doc.get("patch").and_then(Value::as_mapping).cloned());
+
+    if let Some(patch) = custom_patch.as_ref() {
+        if let Some(hints) =
+            lookup_patch_path(patch, &["translator", "spelling_hints"]).and_then(Value::as_i64)
+        {
+            show_hints = hints > 0;
+        }
+        if let Some(always) = lookup_patch_path(patch, &["translator", "always_show_comments"])
+            .and_then(Value::as_bool)
+            && !always
+        {
+            show_hints = false;
+        }
+    }
+
+    let mut switches = SchemaSwitchesState::default();
+    if let Some(switches_seq) = tree.switches_seq {
+        for (idx, val) in switches_seq.iter().enumerate() {
+            let Some(item_map) = val.as_mapping() else {
+                continue;
+            };
+            let Some((slot, binding)) = classify_switch_item(idx, item_map) else {
+                continue;
+            };
+
+            let target = match slot {
+                SwitchSlot::AsciiMode => &mut switches.ascii_mode,
+                SwitchSlot::AsciiPunct => &mut switches.ascii_punct,
+                SwitchSlot::Traditional => &mut switches.traditional,
+                SwitchSlot::Emoji => &mut switches.emoji,
+                SwitchSlot::FullShape => &mut switches.full_shape,
+                SwitchSlot::SingleChar => &mut switches.single_char,
+            };
+            if target.supported {
+                continue;
+            }
+
+            let idx_seg = format!("@{idx}");
+            let custom_reset = custom_patch
+                .as_ref()
+                .and_then(|p| lookup_patch_path(p, &["switches", &idx_seg, "reset"]))
+                .and_then(Value::as_i64)
+                .map(|n| n as i32);
+
+            let inline_reset = tree.inline_resets.get(&idx).copied();
+
+            let schema_reset = item_map
+                .get("reset")
+                .and_then(Value::as_i64)
+                .map(|n| n as i32);
+
+            let user_opt_reset = if binding.is_group {
+                binding
+                    .option_names
+                    .iter()
+                    .position(|name| user_options.get(name).copied() == Some(true))
+                    .map(|pos| pos as i32)
+            } else {
+                binding
+                    .option_names
+                    .first()
+                    .and_then(|name| user_options.get(name).copied())
+                    .map(|b| if b { 1 } else { 0 })
+            };
+
+            let effective_reset = custom_reset
+                .or(inline_reset)
+                .or(schema_reset)
+                .or(user_opt_reset)
+                .unwrap_or(0);
+
+            target.supported = true;
+            target.enabled = binding.ui_enabled_from_reset(effective_reset);
+            target.binding = Some(binding);
+        }
+    }
+
+    SchemaSettings {
+        show_spelling_hints: show_hints,
+        switches,
+    }
 }
 
 /// Loads default switch states for `schema_id` following `librime` precedence:
 /// `<schema>.custom.yaml` (`switches/@N/reset`) -> child `__patch` -> `<schema>.schema.yaml` (`reset`) -> `user.yaml` (`var/option`) -> `0`.
+#[allow(dead_code)]
 pub fn load_schema_switches(
     user_dir: &Path,
     shared_dirs: &[PathBuf],
     schema_id: &str,
 ) -> SchemaSwitchesState {
-    let mut state = SchemaSwitchesState::default();
-    let Some((switches_seq, inline_resets)) =
-        resolve_schema_switches_tree(user_dir, shared_dirs, schema_id, 0)
-    else {
-        return state;
-    };
-
-    let custom_patch: Option<Mapping> =
-        fs::read_to_string(user_dir.join(format!("{schema_id}.custom.yaml")))
-            .ok()
-            .and_then(|s| serde_yaml_ng::from_str::<Value>(&s).ok())
-            .and_then(|doc| doc.get("patch").and_then(Value::as_mapping).cloned());
-    let user_options = read_user_yaml_options(user_dir);
-
-    for (idx, val) in switches_seq.iter().enumerate() {
-        let Some(item_map) = val.as_mapping() else {
-            continue;
-        };
-        let Some((slot, binding)) = classify_switch_item(idx, item_map) else {
-            continue;
-        };
-
-        let target = match slot {
-            SwitchSlot::AsciiMode => &mut state.ascii_mode,
-            SwitchSlot::AsciiPunct => &mut state.ascii_punct,
-            SwitchSlot::Traditional => &mut state.traditional,
-            SwitchSlot::Emoji => &mut state.emoji,
-            SwitchSlot::FullShape => &mut state.full_shape,
-            SwitchSlot::SingleChar => &mut state.single_char,
-        };
-        if target.supported {
-            continue;
-        }
-
-        let idx_seg = format!("@{idx}");
-        let custom_reset = custom_patch
-            .as_ref()
-            .and_then(|p| lookup_patch_path(p, &["switches", &idx_seg, "reset"]))
-            .and_then(Value::as_i64)
-            .map(|n| n as i32);
-
-        let inline_reset = inline_resets.get(&idx).copied();
-
-        let schema_reset = item_map
-            .get(Value::String("reset".into()))
-            .and_then(Value::as_i64)
-            .map(|n| n as i32);
-
-        let user_opt_reset = if binding.is_group {
-            binding
-                .option_names
-                .iter()
-                .position(|name| user_options.get(name).copied() == Some(true))
-                .map(|pos| pos as i32)
-        } else {
-            binding
-                .option_names
-                .first()
-                .and_then(|name| user_options.get(name).copied())
-                .map(|b| if b { 1 } else { 0 })
-        };
-
-        let effective_reset = custom_reset
-            .or(inline_reset)
-            .or(schema_reset)
-            .or(user_opt_reset)
-            .unwrap_or(0);
-
-        target.supported = true;
-        target.enabled = binding.ui_enabled_from_reset(effective_reset);
-        target.binding = Some(binding);
-    }
-
-    state
-}
-
-fn read_schema_yaml(user_dir: &Path, shared_dirs: &[PathBuf], schema_id: &str) -> Option<Value> {
-    let fname = format!("{schema_id}.schema.yaml");
-    let user_p = user_dir.join(&fname);
-    if let Ok(raw) = fs::read_to_string(&user_p) {
-        if let Ok(val) = serde_yaml_ng::from_str::<Value>(&raw) {
-            return Some(val);
-        }
-    }
-    for shared in shared_dirs {
-        let p = shared.join(&fname);
-        if let Ok(raw) = fs::read_to_string(&p) {
-            if let Ok(val) = serde_yaml_ng::from_str::<Value>(&raw) {
-                return Some(val);
-            }
-        }
-    }
-    None
-}
-
-fn read_previously_selected_schema(user_dir: &Path) -> Option<String> {
-    let raw = fs::read_to_string(user_dir.join("user.yaml")).ok()?;
-    let doc: Value = serde_yaml_ng::from_str(&raw).ok()?;
-    doc.get("var")?
-        .get("previously_selected_schema")?
-        .as_str()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    load_schema_settings(user_dir, shared_dirs, schema_id).switches
 }
 
 fn read_default_yaml(user_dir: &Path, shared_dirs: &[PathBuf]) -> Option<Value> {
     let user_default = user_dir.join("default.yaml");
-    if let Ok(raw) = fs::read_to_string(&user_default) {
-        if let Ok(val) = serde_yaml_ng::from_str::<Value>(&raw) {
-            return Some(val);
-        }
+    if let Ok(raw) = fs::read_to_string(&user_default)
+        && let Ok(val) = parse_rime_yaml_lenient(&raw)
+    {
+        return Some(val);
     }
     for shared in shared_dirs {
         let p = shared.join("default.yaml");
-        if let Ok(raw) = fs::read_to_string(&p) {
-            if let Ok(val) = serde_yaml_ng::from_str::<Value>(&raw) {
-                return Some(val);
-            }
+        if let Ok(raw) = fs::read_to_string(&p)
+            && let Ok(val) = parse_rime_yaml_lenient(&raw)
+        {
+            return Some(val);
         }
     }
     None
 }
 
 fn apply_base_default(state: &mut RimeConfigState, doc: &Value) {
-    if let Some(list) = doc.get("schema_list").and_then(parse_schema_list) {
-        if !list.is_empty() {
-            state.schema_list = list;
-        }
+    if let Some(list) = doc.get("schema_list").and_then(parse_schema_list)
+        && !list.is_empty()
+    {
+        state.schema_list = list;
     }
     if let Some(n) = doc
         .get("menu")
@@ -837,16 +915,13 @@ fn apply_base_default(state: &mut RimeConfigState, doc: &Value) {
     {
         state.page_size = n as i32;
     }
-    if let Some(switcher) = doc.get("switcher") {
-        if let Some(keys) = switcher.get("hotkeys").and_then(parse_string_list) {
-            state.switcher_hotkeys = keys;
-        }
+    if let Some(switcher) = doc.get("switcher")
+        && let Some(keys) = switcher.get("hotkeys").and_then(parse_string_list)
+    {
+        state.switcher_hotkeys = keys;
     }
     if let Some(punct) = doc.get("punctuator") {
-        if let Some(action) = punct
-            .get("digit_separator_action")
-            .and_then(Value::as_str)
-        {
+        if let Some(action) = punct.get("digit_separator_action").and_then(Value::as_str) {
             state.digit_separator_ascii = action != "commit";
         } else if let Some(seps) = punct.get("digit_separators").and_then(Value::as_str) {
             state.digit_separator_ascii = !seps.is_empty();
@@ -863,10 +938,10 @@ fn apply_base_default(state: &mut RimeConfigState, doc: &Value) {
 }
 
 fn apply_patch(state: &mut RimeConfigState, patch: &Mapping) {
-    if let Some(list) = lookup_patch_path(patch, &["schema_list"]).and_then(parse_schema_list) {
-        if !list.is_empty() {
-            state.schema_list = list;
-        }
+    if let Some(list) = lookup_patch_path(patch, &["schema_list"]).and_then(parse_schema_list)
+        && !list.is_empty()
+    {
+        state.schema_list = list;
     }
 
     if let Some(n) = lookup_patch_path(patch, &["menu", "page_size"]).and_then(Value::as_i64) {
@@ -889,8 +964,8 @@ fn apply_patch(state: &mut RimeConfigState, patch: &Mapping) {
         state.digit_separator_ascii = !seps.is_empty();
     }
 
-    if let Some(b) = lookup_patch_path(patch, &["ascii_composer", "good_old_caps_lock"])
-        .and_then(Value::as_bool)
+    if let Some(b) =
+        lookup_patch_path(patch, &["ascii_composer", "good_old_caps_lock"]).and_then(Value::as_bool)
     {
         state.good_old_caps_lock = b;
     }
@@ -908,17 +983,17 @@ fn apply_patch(state: &mut RimeConfigState, patch: &Mapping) {
         ("Control_L", &mut state.control_l),
         ("Control_R", &mut state.control_r),
     ] {
-        if let Some(s) = lookup_patch_path(patch, &["ascii_composer", "switch_key", key])
-            .and_then(Value::as_str)
+        if let Some(s) =
+            lookup_patch_path(patch, &["ascii_composer", "switch_key", key]).and_then(Value::as_str)
         {
             *target = s.to_string();
         }
     }
 
-    if let Some(bindings_val) = lookup_patch_path(patch, &["key_binder", "bindings", "+"]) {
-        if let Some(rules) = parse_key_bindings(bindings_val) {
-            state.extra_bindings = rules;
-        }
+    if let Some(bindings_val) = lookup_patch_path(patch, &["key_binder", "bindings", "+"])
+        && let Some(rules) = parse_key_bindings(bindings_val)
+    {
+        state.extra_bindings = rules;
     }
 }
 
@@ -930,29 +1005,13 @@ fn apply_switch_key_map(state: &mut RimeConfigState, sk: &Mapping) {
         ("Control_L", &mut state.control_l),
         ("Control_R", &mut state.control_r),
     ] {
-        if let Some(s) = sk.get(Value::String(key.to_string())).and_then(Value::as_str) {
+        if let Some(s) = sk
+            .get(Value::String(key.to_string()))
+            .and_then(Value::as_str)
+        {
             *target = s.to_string();
         }
     }
-}
-
-pub fn lookup_patch_path<'a>(map: &'a Mapping, segments: &[&str]) -> Option<&'a Value> {
-    if segments.is_empty() {
-        return None;
-    }
-    let joined = segments.join("/");
-    if let Some(v) = map.get(Value::String(joined)) {
-        return Some(v);
-    }
-    for split in (1..segments.len()).rev() {
-        let prefix = segments[..split].join("/");
-        if let Some(sub) = map.get(Value::String(prefix)).and_then(Value::as_mapping) {
-            if let Some(v) = lookup_patch_path(sub, &segments[split..]) {
-                return Some(v);
-            }
-        }
-    }
-    None
 }
 
 fn parse_schema_list(val: &Value) -> Option<Vec<String>> {
@@ -999,23 +1058,22 @@ fn parse_key_bindings(val: &Value) -> Option<Vec<KeyBindingRule>> {
         if accept.is_empty() {
             continue;
         }
-        let (action_kind, action_value) = if let Some(v) =
-            m.get(Value::String("send".into())).and_then(Value::as_str)
-        {
-            ("send".to_string(), v.to_string())
-        } else if let Some(v) = m
-            .get(Value::String("toggle".into()))
-            .and_then(Value::as_str)
-        {
-            ("toggle".to_string(), v.to_string())
-        } else if let Some(v) = m
-            .get(Value::String("select".into()))
-            .and_then(Value::as_str)
-        {
-            ("select".to_string(), v.to_string())
-        } else {
-            continue;
-        };
+        let (action_kind, action_value) =
+            if let Some(v) = m.get(Value::String("send".into())).and_then(Value::as_str) {
+                ("send".to_string(), v.to_string())
+            } else if let Some(v) = m
+                .get(Value::String("toggle".into()))
+                .and_then(Value::as_str)
+            {
+                ("toggle".to_string(), v.to_string())
+            } else if let Some(v) = m
+                .get(Value::String("select".into()))
+                .and_then(Value::as_str)
+            {
+                ("select".to_string(), v.to_string())
+            } else {
+                continue;
+            };
         out.push(KeyBindingRule {
             when,
             accept,
@@ -1088,7 +1146,10 @@ pub fn load_frontend_style(profile: &RimeProfile) -> FrontendStyleState {
             continue;
         };
         let layer_map = if is_patch_file {
-            match root.get(Value::String("patch".into())).and_then(Value::as_mapping) {
+            match root
+                .get(Value::String("patch".into()))
+                .and_then(Value::as_mapping)
+            {
                 Some(m) => m,
                 None => continue,
             }
@@ -1096,8 +1157,8 @@ pub fn load_frontend_style(profile: &RimeProfile) -> FrontendStyleState {
             root
         };
 
-        if let Some(schemes) = lookup_layer_node(layer_map, &["preset_color_schemes"])
-            .and_then(Value::as_mapping)
+        if let Some(schemes) =
+            lookup_patch_path(layer_map, &["preset_color_schemes"]).and_then(Value::as_mapping)
         {
             for (k, v) in schemes {
                 let Some(id) = k.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
@@ -1121,7 +1182,7 @@ pub fn load_frontend_style(profile: &RimeProfile) -> FrontendStyleState {
         }
 
         if uses_candidate_list_layout {
-            if let Some(layout) = lookup_layer_node(layer_map, &["style", "candidate_list_layout"])
+            if let Some(layout) = lookup_patch_path(layer_map, &["style", "candidate_list_layout"])
                 .and_then(Value::as_str)
             {
                 match layout.trim() {
@@ -1130,23 +1191,23 @@ pub fn load_frontend_style(profile: &RimeProfile) -> FrontendStyleState {
                     _ => {}
                 }
             } else if let Some(b) =
-                lookup_layer_node(layer_map, &["style", "horizontal"]).and_then(Value::as_bool)
+                lookup_patch_path(layer_map, &["style", "horizontal"]).and_then(Value::as_bool)
             {
                 state.horizontal = b;
             }
         } else if let Some(b) =
-            lookup_layer_node(layer_map, &["style", "horizontal"]).and_then(Value::as_bool)
+            lookup_patch_path(layer_map, &["style", "horizontal"]).and_then(Value::as_bool)
         {
             state.horizontal = b;
         }
 
         if let Some(b) =
-            lookup_layer_node(layer_map, &["style", "inline_preedit"]).and_then(Value::as_bool)
+            lookup_patch_path(layer_map, &["style", "inline_preedit"]).and_then(Value::as_bool)
         {
             state.inline_preedit = b;
         }
 
-        if let Some(val) = lookup_layer_node(layer_map, &["style", "color_scheme"]) {
+        if let Some(val) = lookup_patch_path(layer_map, &["style", "color_scheme"]) {
             match val {
                 Value::Null => state.color_scheme.clear(),
                 Value::String(s) => {
@@ -1161,21 +1222,20 @@ pub fn load_frontend_style(profile: &RimeProfile) -> FrontendStyleState {
             }
         }
 
-        if supports_font_point {
-            if let Some(pt) =
-                lookup_layer_node(layer_map, &["style", "font_point"]).and_then(Value::as_i64)
-            {
-                state.font_point = (pt as i32).clamp(6, 72);
-            }
+        if supports_font_point
+            && let Some(pt) =
+                lookup_patch_path(layer_map, &["style", "font_point"]).and_then(Value::as_i64)
+        {
+            state.font_point = (pt as i32).clamp(6, 72);
         }
 
         if is_weasel {
-            if let Some(b) = lookup_layer_node(layer_map, &["style", "paging_on_scroll"])
+            if let Some(b) = lookup_patch_path(layer_map, &["style", "paging_on_scroll"])
                 .and_then(Value::as_bool)
             {
                 state.paging_on_scroll = b;
             }
-            if let Some(b) = lookup_layer_node(layer_map, &["style", "display_tray_icon"])
+            if let Some(b) = lookup_patch_path(layer_map, &["style", "display_tray_icon"])
                 .and_then(Value::as_bool)
             {
                 state.display_tray_icon = b;
@@ -1184,19 +1244,13 @@ pub fn load_frontend_style(profile: &RimeProfile) -> FrontendStyleState {
     }
 
     if matches!(profile.frontend, FrontendKind::IBus) {
-        state.color_scheme_options = [
-            ("", "系统默认无高亮"),
-            ("aqua", "碧水 (aqua)"),
-            ("azure", "青天 (azure)"),
-            ("ink", "墨池 (ink)"),
-            ("luna", "明月 (luna)"),
-        ]
-        .into_iter()
-        .map(|(id, label)| ColorSchemeOption {
-            id: id.to_string(),
-            label_zh: label.to_string(),
-        })
-        .collect();
+        state.color_scheme_options = IBUS_COLOR_SCHEMES
+            .iter()
+            .map(|&(id, label)| ColorSchemeOption {
+                id: id.to_string(),
+                label_zh: label.to_string(),
+            })
+            .collect();
     } else {
         state.color_scheme_options = scheme_map
             .into_iter()
@@ -1224,22 +1278,6 @@ pub fn load_frontend_style(profile: &RimeProfile) -> FrontendStyleState {
     }
 
     state
-}
-
-fn lookup_layer_node<'a>(map: &'a Mapping, path: &[&str]) -> Option<&'a Value> {
-    let slash_key = path.join("/");
-    if let Some(val) = map.get(Value::String(slash_key)) {
-        return Some(val);
-    }
-    let mut cur_map = map;
-    for (idx, seg) in path.iter().enumerate() {
-        let v = cur_map.get(Value::String((*seg).to_string()))?;
-        if idx + 1 == path.len() {
-            return Some(v);
-        }
-        cur_map = v.as_mapping()?;
-    }
-    None
 }
 
 #[cfg(test)]
@@ -1517,5 +1555,45 @@ preset_color_schemes:
         assert!(!load_frontend_style(&fcitx_prof).supported);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn loads_schema_settings_from_tab_containing_schema_yaml() {
+        let tmp = std::env::temp_dir().join("rime_desktop_tab_schema_settings_test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        fs::write(
+            tmp.join("rime_ice.schema.yaml"),
+            "schema:\n  schema_id: rime_ice\nswitches:\n  - name: ascii_mode\n    reset: 0\ntranslator:\n  spelling_hints: 0\n  always_show_comments: false\npin_cand_filter:\n  - d\t的\n",
+        )
+        .unwrap();
+
+        let settings = load_schema_settings(&tmp, &[], "rime_ice");
+        assert!(!settings.show_spelling_hints);
+        assert!(settings.switches.ascii_mode.supported);
+        assert!(!settings.switches.ascii_mode.enabled);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn option_spec_tables_are_non_empty_with_unique_codes() {
+        use std::collections::HashSet;
+        for specs in [
+            ASCII_SWITCH_OPTION_SPECS,
+            CAPS_LOCK_OPTION_SPECS,
+            KEY_BINDER_WHEN_SPECS,
+            KEY_BINDER_ACTION_KIND_SPECS,
+            IBUS_COLOR_SCHEMES,
+            MIRROR_PRESET_SPECS,
+        ] {
+            assert!(!specs.is_empty());
+            let mut seen = HashSet::new();
+            for &(code, label) in specs {
+                assert!(!label.is_empty());
+                assert!(seen.insert(code), "duplicate code: {code}");
+            }
+        }
     }
 }

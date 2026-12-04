@@ -1,0 +1,121 @@
+import { VerticalBox } from "std-widgets.slint";
+import { Theme } from "../types.slint";
+
+component InfoRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> value;
+
+    height: 26px;
+    spacing: 12px;
+
+    Text {
+        text: root.label;
+        width: 84px;
+        font-size: 13px;
+        font-weight: 600;
+        opacity: 0.72;
+        vertical-alignment: center;
+    }
+
+    Text {
+        text: root.value;
+        font-size: 13px;
+        vertical-alignment: center;
+    }
+}
+
+export component AboutView inherits VerticalLayout {
+    in property <string> app-version: "v0.6.6";
+    callback open-source-repo-clicked();
+
+    alignment: center;
+    padding: 24px;
+
+    HorizontalLayout {
+        alignment: center;
+
+        VerticalBox {
+            width: 460px;
+            spacing: 22px;
+
+            VerticalLayout {
+                spacing: 4px;
+
+                Text {
+                    text: "裘钟";
+                    font-size: 28px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                }
+
+                Text {
+                    text: "Rime Desktop";
+                    font-size: 13px;
+                    opacity: 0.58;
+                    horizontal-alignment: center;
+                }
+
+                Text {
+                    text: "跨平台 Rime 输入法可视化配置与方案管理工具";
+                    font-size: 13px;
+                    opacity: 0.72;
+                    horizontal-alignment: center;
+                }
+            }
+
+            VerticalLayout {
+                padding-left: 24px;
+                padding-right: 24px;
+                spacing: 12px;
+
+                InfoRow { label: "版本"; value: root.app-version; }
+                InfoRow { label: "作者"; value: "Kholin"; }
+                InfoRow { label: "开源协议"; value: "BSD 3-Clause License"; }
+
+                HorizontalLayout {
+                    height: 28px;
+                    spacing: 12px;
+                    alignment: start;
+
+                    Text {
+                        text: "源码地址";
+                        width: 84px;
+                        font-size: 13px;
+                        font-weight: 600;
+                        opacity: 0.72;
+                        vertical-alignment: center;
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+
+                        Rectangle {
+                            width: repo-link-text.preferred-width;
+                            height: repo-link-text.preferred-height + 2px;
+
+                            repo-link-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.open-source-repo-clicked(); }
+                            }
+
+                            repo-link-text := Text {
+                                y: 0px;
+                                text: "https://github.com/oodzchen/rime-desktop";
+                                font-size: 13px;
+                                color: Theme.link-color(repo-link-touch.has-hover);
+                            }
+
+                            Rectangle {
+                                y: repo-link-text.preferred-height;
+                                width: parent.width;
+                                height: 1px;
+                                background: repo-link-text.color;
+                                opacity: repo-link-touch.has-hover ? 1.0 : 0.65;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

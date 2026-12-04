@@ -1,0 +1,280 @@
+use crate::app::state::{AppState, PersistResult};
+use crate::app::viewmodel::format_bytes_short;
+use crate::core::packages::PackageManager;
+use crate::core::packages::fetcher::{CancelToken, PackageError, ProgressPhase};
+use crate::core::packages::registry::CatalogEntry;
+use crate::core::packages::transaction::{InstallOutcome, UninstallOutcome};
+use crate::core::patch::save_user_yaml_options;
+use crate::platform::{
+    capture_deploy_snapshot, deploy_profile, next_deploy_generation, run_post_deploy_sync,
+};
+use crate::{MainWindow, PackagesState};
+use slint::ComponentHandle;
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+
+pub enum PackageWorkerEvent {
+    Progress {
+        text: String,
+        fraction: f32,
+    },
+    InstallFinished {
+        pkg_name: String,
+        result: Result<InstallOutcome, PackageError>,
+        deploy_msg: Option<String>,
+    },
+    UninstallFinished {
+        pkg_name: String,
+        result: Result<UninstallOutcome, String>,
+        deploy_msg: Option<String>,
+    },
+    UpdatesChecked {
+        result: Result<HashMap<String, String>, PackageError>,
+    },
+}
+
+pub fn push_worker_event(
+    ui_weak: &slint::Weak<MainWindow>,
+    queue: &Arc<Mutex<VecDeque<PackageWorkerEvent>>>,
+    event: PackageWorkerEvent,
+) {
+    if let Ok(mut q) = queue.lock() {
+        q.push_back(event);
+    }
+    let handle = ui_weak.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(ui) = handle.upgrade() {
+            ui.global::<PackagesState>().invoke_poll_package_events();
+        }
+    });
+}
+
+pub fn spawn_install_task(
+    ui: &MainWindow,
+    state: &Rc<RefCell<AppState>>,
+    events: &Arc<Mutex<VecDeque<PackageWorkerEvent>>>,
+    entry: CatalogEntry,
+) {
+    let (profile, network, cancel) = {
+        let mut st = state.borrow_mut();
+        if st.active_cancel_token.is_some() {
+            return;
+        }
+        let Some(prof) = st.active_profile.clone() else {
+            let pkg_ui = ui.global::<PackagesState>();
+            pkg_ui.set_pkg_status_is_error(true);
+            pkg_ui.set_pkg_status_text("请先配置 Rime 用户目录".into());
+            return;
+        };
+        let token = CancelToken::new();
+        st.active_cancel_token = Some(token.clone());
+        (prof, st.network.clone(), token)
+    };
+
+    let pkg_ui = ui.global::<PackagesState>();
+    pkg_ui.set_pkg_busy(true);
+    pkg_ui.set_pkg_progress(-1.0);
+    pkg_ui.set_pkg_status_is_error(false);
+    pkg_ui.set_pkg_status_text(format!("准备安装 {}...", entry.name).into());
+
+    let ui_weak = ui.as_weak();
+    let queue = events.clone();
+    std::thread::spawn(move || {
+        let pkg_name = entry.name.clone();
+        let res = match PackageManager::new(network) {
+            Ok(mgr) => mgr.install_or_update(
+                &profile.user_dir,
+                &profile.shared_dirs,
+                &entry,
+                &cancel,
+                &mut |upd| {
+                    let (text, fraction) = match upd.phase {
+                        ProgressPhase::Downloading => {
+                            if let Some(total) = upd.total_bytes.filter(|&t| t > 0) {
+                                let frac =
+                                    (upd.downloaded_bytes as f32 / total as f32).clamp(0.0, 1.0);
+                                (
+                                    format!(
+                                        "{} ({} / {})",
+                                        upd.message,
+                                        format_bytes_short(upd.downloaded_bytes),
+                                        format_bytes_short(total)
+                                    ),
+                                    frac,
+                                )
+                            } else {
+                                (
+                                    format!(
+                                        "{} ({})",
+                                        upd.message,
+                                        format_bytes_short(upd.downloaded_bytes)
+                                    ),
+                                    -1.0,
+                                )
+                            }
+                        }
+                        ProgressPhase::Extracting => {
+                            let frac = upd
+                                .total_bytes
+                                .filter(|&t| t > 0)
+                                .map(|t| (upd.downloaded_bytes as f32 / t as f32).clamp(0.0, 1.0))
+                                .unwrap_or(-1.0);
+                            (upd.message, frac)
+                        }
+                        _ => (upd.message, -1.0),
+                    };
+                    push_worker_event(
+                        &ui_weak,
+                        &queue,
+                        PackageWorkerEvent::Progress { text, fraction },
+                    );
+                },
+            ),
+            Err(e) => Err(PackageError::Message(e)),
+        };
+
+        let deploy_msg = if res.is_ok() {
+            push_worker_event(
+                &ui_weak,
+                &queue,
+                PackageWorkerEvent::Progress {
+                    text: format!("正在重新部署以应用 {pkg_name}..."),
+                    fraction: 1.0,
+                },
+            );
+            Some(match deploy_profile(&profile) {
+                Ok(msg) => msg,
+                Err(err) => format!("文件已安装，但自动部署失败：{err}"),
+            })
+        } else {
+            None
+        };
+
+        push_worker_event(
+            &ui_weak,
+            &queue,
+            PackageWorkerEvent::InstallFinished {
+                pkg_name,
+                result: res,
+                deploy_msg,
+            },
+        );
+    });
+}
+
+pub fn spawn_uninstall_task(
+    ui: &MainWindow,
+    state: &Rc<RefCell<AppState>>,
+    events: &Arc<Mutex<VecDeque<PackageWorkerEvent>>>,
+    pkg_id: String,
+) {
+    let (profile, pkg_name) = {
+        let mut st = state.borrow_mut();
+        if st.active_cancel_token.is_some() {
+            return;
+        }
+        let Some(prof) = st.active_profile.clone() else {
+            return;
+        };
+        let name = st
+            .installed_packages
+            .iter()
+            .find(|p| p.id == pkg_id)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| pkg_id.clone());
+        st.active_cancel_token = Some(CancelToken::new());
+        (prof, name)
+    };
+
+    let pkg_ui = ui.global::<PackagesState>();
+    pkg_ui.set_pkg_busy(true);
+    pkg_ui.set_pkg_progress(-1.0);
+    pkg_ui.set_pkg_status_is_error(false);
+    pkg_ui.set_pkg_status_text(format!("正在安全卸载 {pkg_name}...").into());
+
+    let ui_handle = ui.as_weak();
+    let queue = events.clone();
+    std::thread::spawn(move || {
+        let res =
+            PackageManager::uninstall_package(&profile.user_dir, &profile.shared_dirs, &pkg_id);
+        let deploy_msg = if res.is_ok() {
+            Some(match deploy_profile(&profile) {
+                Ok(msg) => msg,
+                Err(err) => format!("文件已卸载，但自动部署失败：{err}"),
+            })
+        } else {
+            None
+        };
+        push_worker_event(
+            &ui_handle,
+            &queue,
+            PackageWorkerEvent::UninstallFinished {
+                pkg_name,
+                result: res,
+                deploy_msg,
+            },
+        );
+    });
+}
+
+pub fn spawn_check_updates_task(
+    ui: &MainWindow,
+    events: &Arc<Mutex<VecDeque<PackageWorkerEvent>>>,
+    profile: crate::core::types::RimeProfile,
+    network: crate::core::types::NetworkSettings,
+    cancel: CancelToken,
+) {
+    let pkg_ui = ui.global::<PackagesState>();
+    pkg_ui.set_pkg_busy(true);
+    pkg_ui.set_pkg_progress(-1.0);
+    pkg_ui.set_pkg_status_is_error(false);
+    pkg_ui.set_pkg_status_text("正在检查已安装配置包的远端更新...".into());
+
+    let ui_handle = ui.as_weak();
+    let queue = events.clone();
+    std::thread::spawn(move || {
+        let res = match PackageManager::new(network) {
+            Ok(mgr) => mgr.check_updates(&profile.user_dir, &cancel),
+            Err(e) => Err(PackageError::Message(e)),
+        };
+        push_worker_event(
+            &ui_handle,
+            &queue,
+            PackageWorkerEvent::UpdatesChecked { result: res },
+        );
+    });
+}
+
+pub fn spawn_deploy_task(r: PersistResult) {
+    let deploy_gen = next_deploy_generation();
+    std::thread::spawn(move || {
+        let deploy_snapshot = r
+            .reapply_schema
+            .as_deref()
+            .map(|s| capture_deploy_snapshot(&r.profile.user_dir, s))
+            .unwrap_or_default();
+        if let Err(e) = deploy_profile(&r.profile) {
+            eprintln!("{e}");
+        } else if let Some(schema_id) = r.reapply_schema {
+            let user_dir_for_reset = r.profile.user_dir.clone();
+            let updates = r.user_yaml_updates;
+            run_post_deploy_sync(
+                &r.profile,
+                &schema_id,
+                r.ascii_mode_override,
+                deploy_snapshot,
+                r.reset_runtime_switches,
+                deploy_gen,
+                Box::new(move || {
+                    if !updates.is_empty()
+                        && let Err(e) = save_user_yaml_options(&user_dir_for_reset, &updates)
+                    {
+                        eprintln!("{e}");
+                    }
+                }),
+            );
+        }
+    });
+}

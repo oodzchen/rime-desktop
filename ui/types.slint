@@ -1,0 +1,231 @@
+import { Palette } from "std-widgets.slint";
+
+export enum AppTab {
+    general,
+    keys,
+    packages,
+    advanced,
+    about,
+}
+
+export enum ControlKind {
+    text,
+    radio,
+    select,
+    int,
+}
+
+export struct KeyBindingRow {
+    when_label: string,
+    accept: string,
+    action_label: string,
+}
+
+export struct DownloadLinkRow {
+    name: string,
+    description: string,
+    url: string,
+}
+
+export struct PackageItemRow {
+    id: string,
+    name: string,
+    repo: string,
+    category: string,
+    description: string,
+    installed: bool,
+    can_uninstall: bool,
+    status_label: string,
+    has_update: bool,
+}
+
+export struct AdvancedFieldRow {
+    yaml_key: string,
+    label_zh: string,
+    section_zh: string,
+    show_section_header: bool,
+    control_kind: ControlKind,
+    is_complex_yaml: bool,
+    value_text: string,
+    radio_label_a: string,
+    radio_label_b: string,
+    radio_selected_b: bool,
+    select_options: [string],
+    select_index: int,
+    int_value: int,
+    int_min: int,
+    int_max: int,
+    modified: bool,
+}
+
+export global Theme {
+    out property <length> control-height: 32px;
+    out property <color> subtle-border: Palette.border.transparentize(0.6);
+    out property <color> error-color: #e05252;
+
+    pure public function link-color(hovered: bool) -> color {
+        return Palette.color-scheme == ColorScheme.dark
+            ? (hovered ? #93c5fd : #60a5fa)
+            : (hovered ? #1d4ed8 : #2563eb);
+    }
+}
+
+export global SetupState {
+    in-out property <bool> directory-configured: false;
+    in-out property <[string]> preset-labels: [];
+    in-out property <int> selected-preset-index: 0;
+    in-out property <bool> is-custom-dir: false;
+    in-out property <string> dir-input: "";
+    in-out property <string> setup-error: "";
+    in-out property <bool> has-detected-profiles: true;
+    in-out property <bool> setup-manual-mode: false;
+    in-out property <string> platform-name: "";
+    in-out property <[DownloadLinkRow]> rime-download-links: [];
+
+    callback preset-selected(int);
+    callback browse-directory-clicked();
+    callback apply-directory-clicked();
+    callback open-download-url(string);
+    callback redetect-profiles-clicked();
+}
+
+export global GeneralState {
+    // 方案
+    in-out property <[string]> schema-options: [];
+    in-out property <int> active-schema-index: 0;
+    in-out property <int> page-size: 5;
+    in-out property <string> switcher-hotkey: "";
+    in-out property <bool> capturing-switcher-hotkey: false;
+    in-out property <bool> opt-digit-separator-ascii: true;
+    in-out property <bool> opt-spelling-hints: true;
+
+    // 方案默认开关状态
+    in-out property <bool> has-sw-ascii-mode: false;
+    in-out property <bool> opt-sw-ascii-mode: false;
+    in-out property <bool> has-sw-ascii-punct: false;
+    in-out property <bool> opt-sw-ascii-punct: false;
+    in-out property <bool> has-sw-traditional: false;
+    in-out property <bool> opt-sw-traditional: false;
+    in-out property <bool> has-sw-emoji: false;
+    in-out property <bool> opt-sw-emoji: true;
+    in-out property <bool> has-sw-full-shape: false;
+    in-out property <bool> opt-sw-full-shape: false;
+    in-out property <bool> has-sw-single-char: false;
+    in-out property <bool> opt-sw-single-char: false;
+
+    // 外观与候选框
+    in-out property <bool> has-frontend-style: false;
+    in-out property <bool> style-horizontal: true;
+    in-out property <bool> style-inline-preedit: true;
+    in-out property <[string]> style-color-scheme-options: [];
+    in-out property <int> style-color-scheme-index: 0;
+    in-out property <bool> style-supports-font-point: false;
+    in-out property <int> style-font-point: 14;
+    in-out property <bool> style-is-weasel: false;
+    in-out property <bool> style-paging-on-scroll: true;
+    in-out property <bool> style-display-tray-icon: false;
+
+    // 修饰键
+    in-out property <bool> good-old-caps-lock: true;
+    in-out property <[string]> caps-lock-options: [];
+    in-out property <[string]> modifier-options: [];
+    in-out property <int> caps-lock-index: 0;
+    in-out property <int> shift-l-index: 0;
+    in-out property <int> shift-r-index: 4;
+    in-out property <int> control-l-index: 4;
+    in-out property <int> control-r-index: 4;
+
+    callback active-schema-changed(int);
+    callback page-size-changed(int);
+    callback switcher-hotkey-captured(string, bool, bool, bool, bool);
+    callback opt-digit-separator-ascii-changed(bool);
+    callback opt-spelling-hints-changed(bool);
+    callback opt-sw-ascii-mode-changed(bool);
+    callback opt-sw-ascii-punct-changed(bool);
+    callback opt-sw-traditional-changed(bool);
+    callback opt-sw-emoji-changed(bool);
+    callback opt-sw-full-shape-changed(bool);
+    callback opt-sw-single-char-changed(bool);
+
+    callback style-horizontal-changed(bool);
+    callback style-inline-preedit-changed(bool);
+    callback style-color-scheme-changed(int);
+    callback style-font-point-changed(int);
+    callback style-paging-on-scroll-changed(bool);
+    callback style-display-tray-icon-changed(bool);
+
+    callback good-old-caps-toggled(bool);
+    callback caps-lock-changed(int);
+    callback shift-l-changed(int);
+    callback shift-r-changed(int);
+    callback control-l-changed(int);
+    callback control-r-changed(int);
+}
+
+export global KeysState {
+    in-out property <[KeyBindingRow]> key-bindings: [];
+    in-out property <[string]> when-options: [];
+    in-out property <[string]> action-kind-options: [];
+    in-out property <[string]> target-value-options: [];
+    in-out property <int> new-binding-when-index: 0;
+    in-out property <string> new-binding-accept: "";
+    in-out property <bool> capturing-key: false;
+    in-out property <int> new-binding-action-kind-index: 0;
+    in-out property <int> new-binding-target-index: 0;
+
+    callback key-captured(string, bool, bool, bool, bool);
+    callback action-kind-changed(int);
+    callback add-custom-binding();
+    callback remove-binding(int);
+}
+
+export global PackagesState {
+    in-out property <[PackageItemRow]> package-items: [];
+    in-out property <int> package-filter: 0;
+    in-out property <int> installed-package-count: 0;
+    in-out property <string> custom-recipe-input: "";
+    in-out property <string> custom-recipe-error: "";
+    in-out property <bool> show-network-dialog: false;
+    in-out property <bool> show-custom-recipe-dialog: false;
+    in-out property <[string]> mirror-preset-options: [];
+    in-out property <int> mirror-preset-index: 0;
+    in-out property <string> mirror-prefix-input: "";
+    in-out property <string> proxy-url-input: "";
+    in-out property <bool> pkg-busy: false;
+    in-out property <float> pkg-progress: 0.0;
+    in-out property <string> pkg-status-text: "";
+    in-out property <bool> pkg-status-is-error: false;
+
+    callback package-filter-changed(int);
+    callback install-custom-recipe();
+    callback install-package(string);
+    callback update-package(string);
+    callback uninstall-package(string);
+    callback check-package-updates();
+    callback cancel-package-task();
+    callback open-network-dialog();
+    callback dismiss-pkg-status();
+    callback mirror-preset-selected(int);
+    callback save-network-settings();
+    callback poll-package-events();
+}
+
+export global AdvancedState {
+    in-out property <[string]> advanced-file-options: [];
+    in-out property <int> advanced-selected-file-index: 0;
+    in-out property <string> advanced-file-path-hint: "";
+    in-out property <string> advanced-summary-text: "";
+    in-out property <string> advanced-filter-text: "";
+    in-out property <string> advanced-status-text: "";
+    in-out property <bool> advanced-status-is-error: false;
+    in-out property <[AdvancedFieldRow]> advanced-fields: [];
+
+    callback advanced-file-selected(int);
+    callback advanced-filter-changed(string);
+    callback advanced-open-file-clicked();
+    callback advanced-reload-file-clicked();
+    callback advanced-field-text-edited(string, string);
+    callback advanced-field-radio-changed(int, string, bool);
+    callback advanced-field-select-changed(int, string, string);
+    callback advanced-field-int-changed(string, int);
+}

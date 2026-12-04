@@ -10,22 +10,25 @@ use crate::core::packages::fetcher::{
 };
 use crate::core::packages::manifest::{load_manifest, normalize_rel_path};
 use crate::core::packages::parser::{
-    fallback_scan_rime_files, find_recipe_file, parse_recipe_yaml, resolve_install_files,
-    PatchFileSpec,
+    PatchFileSpec, fallback_scan_rime_files, find_recipe_file, parse_recipe_yaml,
+    resolve_install_files,
 };
 use crate::core::packages::registry::{
-    builtin_catalog, is_installed_in_dirs, source_from_spec, CatalogEntry, PackageSource,
+    CatalogEntry, PackageSource, builtin_catalog, is_installed_in_dirs, source_from_spec,
 };
 use crate::core::packages::transaction::{
-    execute_install_transaction, execute_uninstall_transaction, InstallOutcome, PackageMeta,
-    UninstallOutcome,
+    InstallOutcome, PackageMeta, UninstallOutcome, execute_install_transaction,
+    execute_uninstall_transaction,
 };
 use crate::core::patch::{save_previously_selected_schema, save_sanitized_schema_list};
 use crate::core::schema::{is_auxiliary_schema, scan_schemas, schema_file_exists};
-use crate::platform::{cache_root_dir, NetworkSettings};
+use crate::core::types::NetworkSettings;
+use crate::core::yaml_io::{cache_root_dir, sanitize_id_for_dir};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct StagingGuard {
     dir: PathBuf,
@@ -49,15 +52,7 @@ impl Drop for StagingGuard {
 }
 
 fn sanitize_pkg_dir_name(id: &str) -> String {
-    id.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
+    sanitize_id_for_dir(id)
 }
 
 pub struct PackageManager {
@@ -90,6 +85,7 @@ impl PackageManager {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn install_or_update_with_endpoints(
         &self,
         user_dir: &Path,
@@ -210,9 +206,11 @@ impl PackageManager {
             return Err(PackageError::Cancelled);
         }
 
-        let staging_base = cache_root_dir()
-            .join("staging")
-            .join(format!("{}-{}", sanitize_pkg_dir_name(&entry.id), std::process::id()));
+        let staging_base = cache_root_dir().join("staging").join(format!(
+            "{}-{}",
+            sanitize_pkg_dir_name(&entry.id),
+            std::process::id()
+        ));
         let guard = StagingGuard::new(staging_base).map_err(PackageError::Message)?;
         let extracted_dir = guard.dir.join("repo");
         let rollback_dir = guard.dir.join("rollback");
@@ -288,11 +286,10 @@ impl PackageManager {
                     if let Some(recipe_file) =
                         find_recipe_file(&extracted_dir, recipe_path.as_deref())
                     {
-                        let raw_recipe = fs::read_to_string(&recipe_file).map_err(|e| {
-                            PackageError::Message(format!("读取配方文件失败：{e}"))
-                        })?;
-                        let parsed = parse_recipe_yaml(&raw_recipe, args)
-                            .map_err(PackageError::Message)?;
+                        let raw_recipe = fs::read_to_string(&recipe_file)
+                            .map_err(|e| PackageError::Message(format!("读取配方文件失败：{e}")))?;
+                        let parsed =
+                            parse_recipe_yaml(&raw_recipe, args).map_err(PackageError::Message)?;
 
                         for dl_spec in &parsed.download_files {
                             let dest = extracted_dir.join(&dl_spec.local_path);
@@ -303,7 +300,10 @@ impl PackageManager {
                                 &mut |dl, total| {
                                     on_progress(ProgressUpdate {
                                         phase: ProgressPhase::Downloading,
-                                        message: format!("正在下载附加资源 {}...", dl_spec.local_path),
+                                        message: format!(
+                                            "正在下载附加资源 {}...",
+                                            dl_spec.local_path
+                                        ),
                                         downloaded_bytes: dl,
                                         total_bytes: total,
                                     });
@@ -417,10 +417,8 @@ impl PackageManager {
             version: remote.version,
         };
 
-        let installed_rel_paths: Vec<String> = staging_files
-            .iter()
-            .map(|(_, rel)| rel.clone())
-            .collect();
+        let installed_rel_paths: Vec<String> =
+            staging_files.iter().map(|(_, rel)| rel.clone()).collect();
         let has_custom_default_patch = patch_specs
             .iter()
             .any(|p| p.target_file == "default.custom.yaml");
@@ -446,8 +444,8 @@ impl PackageManager {
         Ok(outcome)
     }
 
-    pub fn uninstall(
-        &self,
+    /// Uninstalls a managed package locally without requiring network/proxy initialization.
+    pub fn uninstall_package(
         user_dir: &Path,
         shared_dirs: &[PathBuf],
         pkg_id: &str,
@@ -456,6 +454,16 @@ impl PackageManager {
         let outcome = execute_uninstall_transaction(user_dir, pkg_id, &mut manifest)?;
         sync_schema_list_after_uninstall(user_dir, shared_dirs)?;
         Ok(outcome)
+    }
+
+    #[allow(dead_code)]
+    pub fn uninstall(
+        &self,
+        user_dir: &Path,
+        shared_dirs: &[PathBuf],
+        pkg_id: &str,
+    ) -> Result<UninstallOutcome, String> {
+        Self::uninstall_package(user_dir, shared_dirs, pkg_id)
     }
 
     pub fn check_updates(
@@ -479,22 +487,144 @@ impl PackageManager {
         cancel: &CancelToken,
     ) -> Result<HashMap<String, String>, PackageError> {
         let manifest = load_manifest(user_dir).map_err(PackageError::Message)?;
-        let mut versions = HashMap::new();
+        if manifest.packages.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        // Deduplicate remote queries by version-determining identity (e.g. multiple recipes
+        // in the same GitHub repo + branch share one commit query).
+        #[derive(Hash, PartialEq, Eq)]
+        enum RemoteQueryKey {
+            Recipe {
+                repo: String,
+                branch: Option<String>,
+            },
+            Release {
+                repo: String,
+                release_tag: Option<String>,
+                asset_pattern: String,
+            },
+        }
+
+        struct QueryTask {
+            source: PackageSource,
+            pkg_ids: Vec<String>,
+        }
+
+        let mut tasks: Vec<QueryTask> = Vec::new();
+        let mut key_to_idx: HashMap<RemoteQueryKey, usize> = HashMap::new();
+
         for pkg in manifest.packages {
             if cancel.is_cancelled() {
                 return Err(PackageError::Cancelled);
             }
-            if let Ok(src) = source_from_spec(&pkg.source_spec) {
-                if let Ok(info) =
-                    self.fetcher
-                        .resolve_remote_info_with_bases(&src, api_base, web_base)
-                {
-                    versions.insert(pkg.id, info.version);
+            let Ok(src) = source_from_spec(&pkg.source_spec) else {
+                continue;
+            };
+            let key = match &src {
+                PackageSource::GitHubRecipe { repo, branch, .. } => RemoteQueryKey::Recipe {
+                    repo: repo.clone(),
+                    branch: branch.clone(),
+                },
+                PackageSource::GitHubReleaseAsset {
+                    repo,
+                    release_tag,
+                    asset_pattern,
+                    ..
+                } => RemoteQueryKey::Release {
+                    repo: repo.clone(),
+                    release_tag: release_tag.clone(),
+                    asset_pattern: asset_pattern.clone(),
+                },
+            };
+            if let Some(&idx) = key_to_idx.get(&key) {
+                tasks[idx].pkg_ids.push(pkg.id);
+            } else {
+                let idx = tasks.len();
+                key_to_idx.insert(key, idx);
+                tasks.push(QueryTask {
+                    source: src,
+                    pkg_ids: vec![pkg.id],
+                });
+            }
+        }
+
+        if tasks.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let cursor = AtomicUsize::new(0);
+        let versions = Mutex::new(HashMap::new());
+        let worker_count = tasks.len().min(4);
+
+        std::thread::scope(|s| {
+            for _ in 0..worker_count {
+                s.spawn(|| {
+                    loop {
+                        if cancel.is_cancelled() {
+                            break;
+                        }
+                        let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                        let Some(task) = tasks.get(idx) else {
+                            break;
+                        };
+                        if let Ok(info) = self.fetcher.resolve_remote_info_with_bases(
+                            &task.source,
+                            api_base,
+                            web_base,
+                        ) && let Ok(mut guard) = versions.lock()
+                        {
+                            for id in &task.pkg_ids {
+                                guard.insert(id.clone(), info.version.clone());
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        if cancel.is_cancelled() {
+            return Err(PackageError::Cancelled);
+        }
+
+        Ok(versions.into_inner().unwrap_or_default())
+    }
+}
+
+fn collect_valid_schemas(
+    user_dir: &Path,
+    shared_dirs: &[PathBuf],
+    configured_list: &[String],
+    extra_schemas: &[String],
+    allow_aux_fallback: bool,
+) -> Vec<String> {
+    let mut valid_list: Vec<String> = Vec::new();
+    for id in configured_list {
+        if schema_file_exists(user_dir, shared_dirs, id) && !valid_list.contains(id) {
+            valid_list.push(id.clone());
+        }
+    }
+    for id in extra_schemas {
+        if schema_file_exists(user_dir, shared_dirs, id) && !valid_list.contains(id) {
+            valid_list.push(id.clone());
+        }
+    }
+    if valid_list.is_empty() {
+        let scanned = scan_schemas(user_dir, shared_dirs, &[]);
+        for entry in &scanned {
+            if !is_auxiliary_schema(&entry.schema_id) && !valid_list.contains(&entry.schema_id) {
+                valid_list.push(entry.schema_id.clone());
+            }
+        }
+        if allow_aux_fallback && valid_list.is_empty() {
+            for entry in &scanned {
+                if !valid_list.contains(&entry.schema_id) {
+                    valid_list.push(entry.schema_id.clone());
                 }
             }
         }
-        Ok(versions)
     }
+    valid_list
 }
 
 /// Ensures `default.custom.yaml`'s `schema_list` contains only schemas that actually exist
@@ -533,28 +663,13 @@ fn sync_schema_list_after_install(
         return Ok(());
     }
 
-    let mut valid_list: Vec<String> = Vec::new();
-    for id in &effective.schema_list {
-        if schema_file_exists(user_dir, shared_dirs, id) && !valid_list.contains(id) {
-            valid_list.push(id.clone());
-        }
-    }
-
-    if !has_custom_default_patch && !installs_default_yaml {
-        for id in newly_installed_schemas {
-            if schema_file_exists(user_dir, shared_dirs, &id) && !valid_list.contains(&id) {
-                valid_list.push(id);
-            }
-        }
-    }
-
-    if valid_list.is_empty() {
-        for entry in scan_schemas(user_dir, shared_dirs, &[]) {
-            if !is_auxiliary_schema(&entry.schema_id) && !valid_list.contains(&entry.schema_id) {
-                valid_list.push(entry.schema_id);
-            }
-        }
-    }
+    let extra = if !has_custom_default_patch && !installs_default_yaml {
+        newly_installed_schemas.as_slice()
+    } else {
+        &[]
+    };
+    let valid_list =
+        collect_valid_schemas(user_dir, shared_dirs, &effective.schema_list, extra, false);
 
     if !valid_list.is_empty() {
         save_sanitized_schema_list(user_dir, &valid_list)?;
@@ -564,35 +679,18 @@ fn sync_schema_list_after_install(
 
 /// Removes deleted schemas from `default.custom.yaml`'s `schema_list` and updates
 /// `user.yaml`'s `previously_selected_schema` if it pointed to an uninstalled schema.
-fn sync_schema_list_after_uninstall(user_dir: &Path, shared_dirs: &[PathBuf]) -> Result<(), String> {
+fn sync_schema_list_after_uninstall(
+    user_dir: &Path,
+    shared_dirs: &[PathBuf],
+) -> Result<(), String> {
     let effective = load_effective_config(user_dir, shared_dirs);
     let has_missing_in_list = effective
         .schema_list
         .iter()
         .any(|id| !schema_file_exists(user_dir, shared_dirs, id));
 
-    let mut valid_list: Vec<String> = Vec::new();
-    for id in &effective.schema_list {
-        if schema_file_exists(user_dir, shared_dirs, id) && !valid_list.contains(id) {
-            valid_list.push(id.clone());
-        }
-    }
-
-    if valid_list.is_empty() {
-        let scanned = scan_schemas(user_dir, shared_dirs, &[]);
-        for entry in &scanned {
-            if !is_auxiliary_schema(&entry.schema_id) && !valid_list.contains(&entry.schema_id) {
-                valid_list.push(entry.schema_id.clone());
-            }
-        }
-        if valid_list.is_empty() {
-            for entry in &scanned {
-                if !valid_list.contains(&entry.schema_id) {
-                    valid_list.push(entry.schema_id.clone());
-                }
-            }
-        }
-    }
+    let valid_list =
+        collect_valid_schemas(user_dir, shared_dirs, &effective.schema_list, &[], true);
 
     if has_missing_in_list && !valid_list.is_empty() {
         save_sanitized_schema_list(user_dir, &valid_list)?;
@@ -600,10 +698,9 @@ fn sync_schema_list_after_uninstall(user_dir: &Path, shared_dirs: &[PathBuf]) ->
 
     if !effective.active_schema.is_empty()
         && !schema_file_exists(user_dir, shared_dirs, &effective.active_schema)
+        && let Some(fallback) = valid_list.first()
     {
-        if let Some(fallback) = valid_list.first() {
-            let _ = save_previously_selected_schema(user_dir, fallback);
-        }
+        let _ = save_previously_selected_schema(user_dir, fallback);
     }
     Ok(())
 }
@@ -611,7 +708,7 @@ fn sync_schema_list_after_uninstall(user_dir: &Path, shared_dirs: &[PathBuf]) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::packages::manifest::{sha256_file, PackageManifest};
+    use crate::core::packages::manifest::{PackageManifest, sha256_file};
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
     use std::sync::atomic::AtomicBool;
@@ -625,6 +722,7 @@ mod tests {
         commit_date: String,
         zip_bytes: Vec<u8>,
         gram_bytes: Vec<u8>,
+        commit_requests: usize,
     }
 
     fn build_test_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
@@ -641,7 +739,9 @@ mod tests {
         buf.into_inner()
     }
 
-    fn start_mock_server(state: Arc<Mutex<MockServerState>>) -> (String, Arc<AtomicBool>, thread::JoinHandle<()>) {
+    fn start_mock_server(
+        state: Arc<Mutex<MockServerState>>,
+    ) -> (String, Arc<AtomicBool>, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
@@ -665,8 +765,17 @@ mod tests {
                                 break;
                             }
                         }
-                        let st = state.lock().unwrap().clone();
-                        let (status, ctype, body): (&str, &str, Vec<u8>) = if path.starts_with("/repos/") && path.contains("/commits/") {
+                        let st = {
+                            let mut guard = state.lock().unwrap();
+                            if path.starts_with("/repos/") && path.contains("/commits/") {
+                                guard.commit_requests += 1;
+                            }
+                            guard.clone()
+                        };
+                        let (status, ctype, body): (&str, &str, Vec<u8>) = if path
+                            .starts_with("/repos/")
+                            && path.contains("/commits/")
+                        {
                             let json = format!(
                                 r#"{{"sha":"{}","commit":{{"committer":{{"date":"{}T10:00:00Z"}}}}}}"#,
                                 st.commit_sha, st.commit_date
@@ -730,7 +839,10 @@ patch_files:
 
         let v1_zip = build_test_zip(&[
             ("rime-ice-main/recipe.yaml", v1_recipe.as_bytes()),
-            ("rime-ice-main/rime_ice.schema.yaml", b"schema:\n  schema_id: rime_ice\n"),
+            (
+                "rime-ice-main/rime_ice.schema.yaml",
+                b"schema:\n  schema_id: rime_ice\n",
+            ),
             ("rime-ice-main/legacy_only.yaml", b"old_v1"),
             ("rime-ice-main/cn_dicts/base.dict.yaml", b"dict_v1"),
             ("rime-ice-main/custom_phrase.txt", b"phrase_v1"),
@@ -783,7 +895,11 @@ patch_files:
 
         // User edits custom_phrase.txt AND edits cn_dicts/base.dict.yaml
         fs::write(user_dir.join("custom_phrase.txt"), b"my_personal_phrase").unwrap();
-        fs::write(user_dir.join("cn_dicts/base.dict.yaml"), b"user_tweaked_dict").unwrap();
+        fs::write(
+            user_dir.join("cn_dicts/base.dict.yaml"),
+            b"user_tweaked_dict",
+        )
+        .unwrap();
 
         // Prepare v2: drops legacy_only.yaml, updates rime_ice.schema.yaml & base.dict.yaml & custom_phrase.txt
         let v2_recipe = r#"
@@ -796,7 +912,10 @@ install_files: >-
 "#;
         let v2_zip = build_test_zip(&[
             ("rime-ice-main/recipe.yaml", v2_recipe.as_bytes()),
-            ("rime-ice-main/rime_ice.schema.yaml", b"schema:\n  schema_id: rime_ice\n  version: 2\n"),
+            (
+                "rime-ice-main/rime_ice.schema.yaml",
+                b"schema:\n  schema_id: rime_ice\n  version: 2\n",
+            ),
             ("rime-ice-main/cn_dicts/base.dict.yaml", b"dict_v2"),
             ("rime-ice-main/custom_phrase.txt", b"phrase_v2"),
         ]);
@@ -821,7 +940,10 @@ install_files: >-
         assert_eq!(out2.version, "2026-04-01 (2222222)");
         assert_eq!(out2.preserved_files, vec!["custom_phrase.txt"]);
         assert_eq!(out2.backed_up_files, vec!["cn_dicts/base.dict.yaml"]);
-        assert!(out2.removed_orphans.contains(&"legacy_only.yaml".to_string()));
+        assert!(
+            out2.removed_orphans
+                .contains(&"legacy_only.yaml".to_string())
+        );
         // custom_phrase.txt stays untouched!
         assert_eq!(
             fs::read_to_string(user_dir.join("custom_phrase.txt")).unwrap(),
@@ -830,27 +952,31 @@ install_files: >-
         // legacy_only.yaml removed!
         assert!(!user_dir.join("legacy_only.yaml").exists());
         // schema updated!
-        assert!(fs::read_to_string(user_dir.join("rime_ice.schema.yaml"))
-            .unwrap()
-            .contains("version: 2"));
+        assert!(
+            fs::read_to_string(user_dir.join("rime_ice.schema.yaml"))
+                .unwrap()
+                .contains("version: 2")
+        );
 
         // Install a second package sharing cn_dicts/base.dict.yaml
         let mut second_manifest = load_manifest(&user_dir).unwrap();
         let base_sha = sha256_file(&user_dir.join("cn_dicts/base.dict.yaml")).unwrap();
-        second_manifest.packages.push(crate::core::packages::manifest::InstalledPackage {
-            id: "other/pkg".into(),
-            name: "other".into(),
-            recipe: "all".into(),
-            source_spec: "other/pkg".into(),
-            version: "1".into(),
-            installed_at: "2026-04-01".into(),
-            files: vec![crate::core::packages::manifest::InstalledFileRecord {
-                path: "cn_dicts/base.dict.yaml".into(),
-                sha256: base_sha,
-                preserve_if_modified: false,
-            }],
-            patched_files: vec![],
-        });
+        second_manifest
+            .packages
+            .push(crate::core::packages::manifest::InstalledPackage {
+                id: "other/pkg".into(),
+                name: "other".into(),
+                recipe: "all".into(),
+                source_spec: "other/pkg".into(),
+                version: "1".into(),
+                installed_at: "2026-04-01".into(),
+                files: vec![crate::core::packages::manifest::InstalledFileRecord {
+                    path: "cn_dicts/base.dict.yaml".into(),
+                    sha256: base_sha,
+                    preserve_if_modified: false,
+                }],
+                patched_files: vec![],
+            });
         crate::core::packages::manifest::save_manifest(&user_dir, &second_manifest).unwrap();
 
         // Uninstall primary package -> shared base.dict.yaml & user-modified custom_phrase.txt stay!
@@ -912,6 +1038,7 @@ schema_list:
                 b"schema:\n  schema_id: double_pinyin_flypy\n",
             )]),
             gram_bytes: vec![],
+            ..Default::default()
         }));
         let (base_url, stop, handle) = start_mock_server(state);
 
@@ -935,7 +1062,7 @@ schema_list:
         let cancel = CancelToken::new();
         mgr.install_or_update_with_endpoints(
             &user_dir,
-            &[shared_dir.clone()],
+            std::slice::from_ref(&shared_dir),
             &entry,
             &base_url,
             &base_url,
@@ -944,7 +1071,7 @@ schema_list:
         )
         .unwrap();
 
-        let effective = load_effective_config(&user_dir, &[shared_dir.clone()]);
+        let effective = load_effective_config(&user_dir, std::slice::from_ref(&shared_dir));
         assert_eq!(
             effective.schema_list,
             vec!["stroke".to_string(), "double_pinyin_flypy".to_string()]
@@ -952,7 +1079,11 @@ schema_list:
 
         // Uninstalling double-pinyin removes double_pinyin_flypy.schema.yaml and prunes it from schema_list
         let uninst = mgr
-            .uninstall(&user_dir, &[shared_dir.clone()], "rime/rime-double-pinyin")
+            .uninstall(
+                &user_dir,
+                std::slice::from_ref(&shared_dir),
+                "rime/rime-double-pinyin",
+            )
             .unwrap();
         assert_eq!(uninst.removed_count, 1);
         assert!(!user_dir.join("double_pinyin_flypy.schema.yaml").exists());
@@ -997,14 +1128,8 @@ schema_list:
             (staging.join("conflict.yaml"), "conflict.yaml".to_string()),
         ];
 
-        let res = execute_install_transaction(
-            &user_dir,
-            &rollback,
-            &files,
-            &[],
-            &meta,
-            &mut manifest,
-        );
+        let res =
+            execute_install_transaction(&user_dir, &rollback, &files, &[], &meta, &mut manifest);
         assert!(res.is_err());
         assert!(!user_dir.join("new_file.yaml").exists());
         assert_eq!(
@@ -1013,6 +1138,104 @@ schema_list:
         );
         assert!(manifest.packages.is_empty());
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn offline_uninstall_does_not_require_network_config() {
+        let tmp = std::env::temp_dir().join("rime_desktop_offline_uninstall_test");
+        let _ = fs::remove_dir_all(&tmp);
+        let user_dir = tmp.join("user");
+        fs::create_dir_all(&user_dir).unwrap();
+        let target_file = user_dir.join("sample.schema.yaml");
+        fs::write(&target_file, "schema:\n  schema_id: sample\n").unwrap();
+        let sha = sha256_file(&target_file).unwrap();
+
+        let manifest = PackageManifest {
+            packages: vec![crate::core::packages::manifest::InstalledPackage {
+                id: "test/offline".into(),
+                name: "offline".into(),
+                recipe: "all".into(),
+                source_spec: "test/offline".into(),
+                version: "1".into(),
+                installed_at: "2026-04-01".into(),
+                files: vec![crate::core::packages::manifest::InstalledFileRecord {
+                    path: "sample.schema.yaml".into(),
+                    sha256: sha,
+                    preserve_if_modified: false,
+                }],
+                patched_files: vec![],
+            }],
+        };
+        crate::core::packages::manifest::save_manifest(&user_dir, &manifest).unwrap();
+
+        let out = PackageManager::uninstall_package(&user_dir, &[], "test/offline").unwrap();
+        assert_eq!(out.removed_count, 1);
+        assert!(!target_file.exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn check_updates_deduplicates_shared_repo_requests() {
+        let tmp = std::env::temp_dir().join("rime_desktop_dedup_updates_test");
+        let _ = fs::remove_dir_all(&tmp);
+        let user_dir = tmp.join("user");
+        fs::create_dir_all(&user_dir).unwrap();
+
+        let state = Arc::new(Mutex::new(MockServerState {
+            commit_sha: "abc1234deadbeef".into(),
+            commit_date: "2026-06-01".into(),
+            ..Default::default()
+        }));
+        let (base_url, stop, handle) = start_mock_server(state.clone());
+
+        let manifest = PackageManifest {
+            packages: vec![
+                crate::core::packages::manifest::InstalledPackage {
+                    id: "iDvel/rime-ice".into(),
+                    name: "雾凇拼音".into(),
+                    recipe: "all".into(),
+                    source_spec: "iDvel/rime-ice@main".into(),
+                    version: "old".into(),
+                    installed_at: "2026-01-01".into(),
+                    files: vec![],
+                    patched_files: vec![],
+                },
+                crate::core::packages::manifest::InstalledPackage {
+                    id: "iDvel/rime-ice:others/recipes/cn_dicts".into(),
+                    name: "雾凇词库".into(),
+                    recipe: "others/recipes/cn_dicts".into(),
+                    source_spec: "iDvel/rime-ice@main:others/recipes/cn_dicts".into(),
+                    version: "old".into(),
+                    installed_at: "2026-01-01".into(),
+                    files: vec![],
+                    patched_files: vec![],
+                },
+            ],
+        };
+        crate::core::packages::manifest::save_manifest(&user_dir, &manifest).unwrap();
+
+        let mgr = PackageManager::new(NetworkSettings::default()).unwrap();
+        let cancel = CancelToken::new();
+        let versions = mgr
+            .check_updates_with_endpoints(&user_dir, &base_url, &base_url, &cancel)
+            .unwrap();
+
+        assert_eq!(
+            versions.get("iDvel/rime-ice").map(String::as_str),
+            Some("2026-06-01 (abc1234)")
+        );
+        assert_eq!(
+            versions
+                .get("iDvel/rime-ice:others/recipes/cn_dicts")
+                .map(String::as_str),
+            Some("2026-06-01 (abc1234)")
+        );
+        assert_eq!(state.lock().unwrap().commit_requests, 1);
+
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = handle.join();
         let _ = fs::remove_dir_all(&tmp);
     }
 }

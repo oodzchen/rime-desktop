@@ -129,8 +129,8 @@ pub fn parse_recipe_yaml(
     raw: &str,
     user_args: &[(String, String)],
 ) -> Result<ParsedRecipe, String> {
-    let doc: Value = serde_yaml_ng::from_str(raw)
-        .map_err(|e| format!("解析配方 YAML 失败：{e}"))?;
+    let doc: Value =
+        serde_yaml_ng::from_str(raw).map_err(|e| format!("解析配方 YAML 失败：{e}"))?;
 
     let mut vars: HashMap<String, String> = HashMap::new();
     let mut parsed = ParsedRecipe::default();
@@ -355,8 +355,8 @@ fn collect_fallback_dir(
     depth: usize,
     out: &mut BTreeMap<String, PathBuf>,
 ) -> Result<(), String> {
-    let entries = fs::read_dir(dir)
-        .map_err(|e| format!("读取解压目录 {} 失败：{e}", dir.display()))?;
+    let entries =
+        fs::read_dir(dir).map_err(|e| format!("读取解压目录 {} 失败：{e}", dir.display()))?;
     for entry in entries.flatten() {
         let path = entry.path();
         let Ok(meta) = fs::symlink_metadata(&path) else {
@@ -368,14 +368,13 @@ fn collect_fallback_dir(
         let fname = entry.file_name();
         let fname = fname.to_string_lossy();
         if meta.is_dir() {
-            if depth == 0
+            if (depth == 0
                 && matches!(
                     fname.as_ref(),
                     "cn_dicts" | "en_dicts" | "dicts" | "opencc" | "lua" | "build"
-                )
+                ))
+                || (depth > 0 && !fname.starts_with('.'))
             {
-                collect_fallback_dir(root, &path, depth + 1, out)?;
-            } else if depth > 0 && !fname.starts_with('.') {
                 collect_fallback_dir(root, &path, depth + 1, out)?;
             }
             continue;
@@ -489,7 +488,11 @@ patch_files:
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(tmp.join("cn_dicts")).unwrap();
         fs::create_dir_all(tmp.join("others/recipes")).unwrap();
-        fs::write(tmp.join("rime_ice.schema.yaml"), "schema:\n  schema_id: rime_ice\n").unwrap();
+        fs::write(
+            tmp.join("rime_ice.schema.yaml"),
+            "schema:\n  schema_id: rime_ice\n",
+        )
+        .unwrap();
         fs::write(tmp.join("cn_dicts/base.dict.yaml"), "test").unwrap();
         fs::write(tmp.join("recipe.yaml"), "recipe:\n  Rx: all\n").unwrap();
         fs::write(tmp.join("README.md"), "ignore").unwrap();
@@ -509,7 +512,10 @@ patch_files:
         )
         .unwrap();
         let dests: Vec<&str> = matched.iter().map(|(_, d)| d.as_str()).collect();
-        assert_eq!(dests, vec!["cn_dicts/base.dict.yaml", "rime_ice.schema.yaml"]);
+        assert_eq!(
+            dests,
+            vec!["cn_dicts/base.dict.yaml", "rime_ice.schema.yaml"]
+        );
 
         let fallback = fallback_scan_rime_files(&tmp).unwrap();
         let fb_dests: Vec<&str> = fallback.iter().map(|(_, d)| d.as_str()).collect();

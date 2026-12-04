@@ -1,79 +1,17 @@
-use serde::{Deserialize, Serialize};
-use std::fs;
+mod app_settings;
+mod fcitx5;
+
+pub use crate::core::types::{FrontendKind, NetworkSettings, RimeProfile, SavedAppConfig};
+pub use crate::platform::app_settings::{load_saved_app_config, save_app_config};
+#[allow(unused_imports)]
+pub use crate::platform::fcitx5::{
+    DeploySnapshot, apply_schema_after_deploy, capture_deploy_snapshot, next_deploy_generation,
+    run_post_deploy_sync,
+};
+
+use crate::platform::fcitx5::{fcitx5_get_current_schema, trigger_fcitx5_subconfig};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-
-#[allow(dead_code)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum FrontendKind {
-    Fcitx5,
-    IBus,
-    Squirrel,
-    Weasel,
-    Custom,
-}
-
-impl FrontendKind {
-    pub fn display_name(self) -> &'static str {
-        match self {
-            FrontendKind::Fcitx5 => "Fcitx5",
-            FrontendKind::IBus => "IBus",
-            FrontendKind::Squirrel => "鼠须管",
-            FrontendKind::Weasel => "小狼毫",
-            FrontendKind::Custom => "自定义目录",
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct RimeProfile {
-    pub frontend: FrontendKind,
-    pub label: String,
-    pub user_dir: PathBuf,
-    pub shared_dirs: Vec<PathBuf>,
-    pub exists: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
-pub struct NetworkSettings {
-    #[serde(default)]
-    pub mirror_prefix: String,
-    #[serde(default)]
-    pub proxy_url: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SavedAppConfig {
-    pub frontend: FrontendKind,
-    pub user_dir: PathBuf,
-    #[serde(default)]
-    pub network: NetworkSettings,
-}
-
-pub fn cache_root_dir() -> PathBuf {
-    dirs::cache_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("rime-desktop")
-}
-
-fn app_config_path() -> Option<PathBuf> {
-    dirs::config_dir().map(|d| d.join("rime-desktop").join("settings.yaml"))
-}
-
-pub fn load_saved_app_config() -> Option<SavedAppConfig> {
-    let path = app_config_path()?;
-    let raw = fs::read_to_string(path).ok()?;
-    serde_yaml_ng::from_str::<SavedAppConfig>(&raw).ok()
-}
-
-pub fn save_app_config(cfg: &SavedAppConfig) -> Result<(), String> {
-    let path = app_config_path().ok_or_else(|| "无法定位应用配置目录".to_string())?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("创建应用配置目录失败：{e}"))?;
-    }
-    let body = serde_yaml_ng::to_string(cfg).map_err(|e| format!("序列化应用配置失败：{e}"))?;
-    fs::write(&path, body).map_err(|e| format!("保存应用配置失败：{e}"))
-}
 
 /// Detects the preferred Simplified Chinese UI font family for the current OS.
 pub fn detect_cjk_font_family() -> String {
@@ -82,16 +20,15 @@ pub fn detect_cjk_font_family() -> String {
         if let Ok(out) = Command::new("fc-match")
             .args(["-f", "%{family}\n", ":lang=zh-cn"])
             .output()
+            && out.status.success()
         {
-            if out.status.success() {
-                let raw = String::from_utf8_lossy(&out.stdout);
-                if let Some(first_line) = raw.lines().next() {
-                    if let Some(family) = first_line.split(',').next() {
-                        let trimmed = family.trim();
-                        if !trimmed.is_empty() {
-                            return trimmed.to_string();
-                        }
-                    }
+            let raw = String::from_utf8_lossy(&out.stdout);
+            if let Some(first_line) = raw.lines().next()
+                && let Some(family) = first_line.split(',').next()
+            {
+                let trimmed = family.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_string();
                 }
             }
         }
@@ -140,7 +77,7 @@ pub fn default_shared_dirs() -> Vec<PathBuf> {
         for env_key in ["ProgramFiles(x86)", "ProgramFiles"] {
             if let Ok(base) = std::env::var(env_key) {
                 let rime_root = PathBuf::from(base).join("Rime");
-                if let Ok(entries) = fs::read_dir(rime_root) {
+                if let Ok(entries) = std::fs::read_dir(rime_root) {
                     let mut dirs_found: Vec<PathBuf> = entries
                         .flatten()
                         .map(|e| e.path().join("data"))
@@ -319,10 +256,10 @@ pub fn expand_user_path(raw: &str) -> PathBuf {
         if let Some(home) = dirs::home_dir() {
             return home.join(rest);
         }
-    } else if trimmed == "~" {
-        if let Some(home) = dirs::home_dir() {
-            return home;
-        }
+    } else if trimmed == "~"
+        && let Some(home) = dirs::home_dir()
+    {
+        return home;
     }
     PathBuf::from(trimmed)
 }
@@ -379,277 +316,6 @@ pub fn query_active_schema_runtime(profile: &RimeProfile) -> Option<String> {
     fcitx5_get_current_schema()
 }
 
-/// Pre-deploy timestamps used to detect when an asynchronous Fcitx5-Rime deploy finishes.
-#[derive(Debug, Clone, Default)]
-pub struct DeploySnapshot {
-    pub last_build_time: Option<i64>,
-    pub build_schema_mtime: Option<std::time::SystemTime>,
-}
-
-/// Captures `user.yaml` `var/last_build_time` and `build/<schema>.schema.yaml` mtime before deploy.
-pub fn capture_deploy_snapshot(user_dir: &Path, schema_id: &str) -> DeploySnapshot {
-    DeploySnapshot {
-        last_build_time: read_user_yaml_last_build_time(user_dir),
-        build_schema_mtime: read_build_schema_mtime(user_dir, schema_id),
-    }
-}
-
-fn read_user_yaml_last_build_time(user_dir: &Path) -> Option<i64> {
-    let raw = fs::read_to_string(user_dir.join("user.yaml")).ok()?;
-    let doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(&raw).ok()?;
-    doc.get("var")?.get("last_build_time")?.as_i64()
-}
-
-fn read_build_schema_mtime(user_dir: &Path, schema_id: &str) -> Option<std::time::SystemTime> {
-    if schema_id.is_empty() {
-        return None;
-    }
-    fs::metadata(user_dir.join("build").join(format!("{schema_id}.schema.yaml")))
-        .ok()?
-        .modified()
-        .ok()
-}
-
-/// Waits for an asynchronous Fcitx5-Rime deploy to complete, ensures `user.yaml` options match
-/// the configured schema switches, and re-applies the active schema (or restarts Fcitx5 when
-/// supported) so `fcitx5-rime`'s pre-deploy `savedOptions_` snapshot cannot revert new defaults.
-pub fn apply_schema_after_deploy(
-    profile: &RimeProfile,
-    schema_id: &str,
-    ascii_mode_override: Option<bool>,
-    snapshot: DeploySnapshot,
-    user_yaml_updates: Vec<(String, bool)>,
-    reset_runtime_switches: bool,
-) {
-    if profile.frontend != FrontendKind::Fcitx5 || schema_id.is_empty() {
-        return;
-    }
-    let user_dir = profile.user_dir.clone();
-    let schema = schema_id.to_string();
-    std::thread::spawn(move || {
-        // Phase 1: Wait until librime finishes building (up to 30s).
-        let mut build_completed = false;
-        for tick in 0..150 {
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            let cur_build_time = read_user_yaml_last_build_time(&user_dir);
-            let cur_mtime = read_build_schema_mtime(&user_dir, &schema);
-            let time_advanced =
-                cur_build_time.is_some() && cur_build_time != snapshot.last_build_time;
-            let mtime_advanced =
-                cur_mtime.is_some() && cur_mtime != snapshot.build_schema_mtime;
-            if time_advanced || mtime_advanced {
-                build_completed = true;
-                break;
-            }
-            // Fallback when neither baseline existed yet.
-            if tick >= 15
-                && snapshot.last_build_time.is_none()
-                && snapshot.build_schema_mtime.is_none()
-                && fcitx5_list_has_schema(&schema)
-            {
-                build_completed = true;
-                break;
-            }
-        }
-
-        // Wait for fcitx5-rime's async deploy-success notification (`updateAppOptions()` ->
-        // `releaseAllSession(false)`) to finish on Fcitx5's main loop before creating a session.
-        if build_completed {
-            std::thread::sleep(std::time::Duration::from_millis(600));
-        }
-
-        // Phase 2: Re-write `user.yaml` switch options in case `finalize()` during deploy
-        // flushed stale in-memory values before maintenance finished.
-        if !user_yaml_updates.is_empty() {
-            if let Err(e) =
-                crate::core::patch::save_user_yaml_options(&user_dir, &user_yaml_updates)
-            {
-                eprintln!("{e}");
-            }
-        }
-
-        // Phase 3: Reset runtime state so `fcitx5-rime`'s pre-deploy `savedOptions_` cannot
-        // override newly deployed defaults.
-        if reset_runtime_switches && fcitx5_can_restart() {
-            fcitx5_restart();
-            std::thread::sleep(std::time::Duration::from_millis(500));
-        }
-
-        for _ in 0..30 {
-            if fcitx5_list_has_schema(&schema) {
-                fcitx5_set_schema(&schema);
-                if fcitx5_get_current_schema().as_deref() == Some(schema.as_str()) {
-                    if let Some(ascii) = ascii_mode_override {
-                        fcitx5_set_ascii_mode(ascii);
-                    }
-                    return;
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_millis(250));
-        }
-    });
-}
-
-fn fcitx5_can_restart() -> bool {
-    let Ok(out) = Command::new("busctl")
-        .args([
-            "--user",
-            "call",
-            "org.fcitx.Fcitx5",
-            "/controller",
-            "org.fcitx.Fcitx.Controller1",
-            "CanRestart",
-        ])
-        .output()
-    else {
-        return false;
-    };
-    out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "b true"
-}
-
-fn fcitx5_restart() {
-    let ok = Command::new("busctl")
-        .args([
-            "--user",
-            "call",
-            "org.fcitx.Fcitx5",
-            "/controller",
-            "org.fcitx.Fcitx.Controller1",
-            "Restart",
-        ])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if !ok {
-        let _ = Command::new("gdbus")
-            .args([
-                "call",
-                "--session",
-                "--dest",
-                "org.fcitx.Fcitx5",
-                "--object-path",
-                "/controller",
-                "--method",
-                "org.fcitx.Fcitx.Controller1.Restart",
-            ])
-            .output();
-    }
-}
-
-fn fcitx5_get_current_schema() -> Option<String> {
-    let out = Command::new("busctl")
-        .args([
-            "--user",
-            "call",
-            "org.fcitx.Fcitx5",
-            "/rime",
-            "org.fcitx.Fcitx.Rime1",
-            "GetCurrentSchema",
-        ])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    // Format: s "double_pinyin_flypy"
-    let first_quote = stdout.find('"')?;
-    let rest = &stdout[first_quote + 1..];
-    let second_quote = rest.find('"')?;
-    let schema = rest[..second_quote].trim();
-    if schema.is_empty() {
-        None
-    } else {
-        Some(schema.to_string())
-    }
-}
-
-fn fcitx5_list_has_schema(schema: &str) -> bool {
-    let Ok(out) = Command::new("busctl")
-        .args([
-            "--user",
-            "call",
-            "org.fcitx.Fcitx5",
-            "/rime",
-            "org.fcitx.Fcitx.Rime1",
-            "ListAllSchemas",
-        ])
-        .output()
-    else {
-        return false;
-    };
-    if !out.status.success() {
-        return false;
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    stdout.contains(&format!("\"{schema}\""))
-}
-
-fn fcitx5_set_schema(schema: &str) {
-    let ok = Command::new("busctl")
-        .args([
-            "--user",
-            "call",
-            "org.fcitx.Fcitx5",
-            "/rime",
-            "org.fcitx.Fcitx.Rime1",
-            "SetSchema",
-            "s",
-            schema,
-        ])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if !ok {
-        let _ = Command::new("gdbus")
-            .args([
-                "call",
-                "--session",
-                "--dest",
-                "org.fcitx.Fcitx5",
-                "--object-path",
-                "/rime",
-                "--method",
-                "org.fcitx.Fcitx.Rime1.SetSchema",
-                schema,
-            ])
-            .output();
-    }
-}
-
-fn fcitx5_set_ascii_mode(ascii: bool) {
-    let val_str = if ascii { "true" } else { "false" };
-    let ok = Command::new("busctl")
-        .args([
-            "--user",
-            "call",
-            "org.fcitx.Fcitx5",
-            "/rime",
-            "org.fcitx.Fcitx.Rime1",
-            "SetAsciiMode",
-            "b",
-            val_str,
-        ])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if !ok {
-        let _ = Command::new("gdbus")
-            .args([
-                "call",
-                "--session",
-                "--dest",
-                "org.fcitx.Fcitx5",
-                "--object-path",
-                "/rime",
-                "--method",
-                "org.fcitx.Fcitx.Rime1.SetAsciiMode",
-                val_str,
-            ])
-            .output();
-    }
-}
-
 /// Triggers Rime user data sync for the selected profile.
 #[allow(dead_code)]
 pub fn sync_profile(profile: &RimeProfile) -> Result<String, String> {
@@ -660,55 +326,6 @@ pub fn sync_profile(profile: &RimeProfile) -> Result<String, String> {
         FrontendKind::IBus | FrontendKind::Custom => {
             Err("当前前端暂不支持直接触发同步操作。".to_string())
         }
-    }
-}
-
-fn trigger_fcitx5_subconfig(action: &str, label: &str) -> Result<String, String> {
-    let uri = format!("fcitx://config/addon/rime/{action}");
-
-    let busctl_res = Command::new("busctl")
-        .args([
-            "--user",
-            "call",
-            "org.fcitx.Fcitx5",
-            "/controller",
-            "org.fcitx.Fcitx.Controller1",
-            "SetConfig",
-            "sv",
-            &uri,
-            "s",
-            "",
-        ])
-        .output();
-
-    if let Ok(out) = busctl_res {
-        if out.status.success() {
-            return Ok(format!("已通过 Fcitx5 D-Bus 触发{label}。"));
-        }
-    }
-
-    let gdbus_res = Command::new("gdbus")
-        .args([
-            "call",
-            "--session",
-            "--dest",
-            "org.fcitx.Fcitx5",
-            "--object-path",
-            "/controller",
-            "--method",
-            "org.fcitx.Fcitx.Controller1.SetConfig",
-            &uri,
-            "<''>",
-        ])
-        .output();
-
-    match gdbus_res {
-        Ok(out) if out.status.success() => Ok(format!("已通过 Fcitx5 D-Bus 触发{label}。")),
-        Ok(out) => {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            Err(format!("调用 Fcitx5 D-Bus 失败：{}", stderr.trim()))
-        }
-        Err(err) => Err(format!("无法执行 busctl/gdbus：{err}")),
     }
 }
 
@@ -731,7 +348,7 @@ fn trigger_weasel(flag: &str, label: &str) -> Result<String, String> {
         for env_key in ["ProgramFiles(x86)", "ProgramFiles"] {
             if let Ok(base) = std::env::var(env_key) {
                 let rime_root = PathBuf::from(base).join("Rime");
-                if let Ok(entries) = fs::read_dir(rime_root) {
+                if let Ok(entries) = std::fs::read_dir(rime_root) {
                     let mut exes: Vec<PathBuf> = entries
                         .flatten()
                         .map(|e| e.path().join("WeaselDeployer.exe"))

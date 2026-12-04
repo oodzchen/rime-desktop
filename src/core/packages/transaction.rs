@@ -1,12 +1,15 @@
 use crate::core::packages::manifest::{
-    is_user_data_file, normalize_rel_path, save_manifest, sha256_file, InstalledFileRecord,
-    InstalledPackage, PackageManifest,
+    InstalledFileRecord, InstalledPackage, PackageManifest, is_user_data_file, normalize_rel_path,
+    save_manifest, sha256_file,
 };
 use crate::core::packages::parser::PatchFileSpec;
 use crate::core::patch::apply_recipe_patch_yaml;
+use crate::core::yaml_io::{sanitize_id_for_dir, write_atomic};
 use chrono::Local;
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::fs::{self, File};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -40,23 +43,7 @@ enum RollbackAction {
     RestoreFromBackup { target: PathBuf, backup: PathBuf },
 }
 
-fn sanitize_id_for_dir(id: &str) -> String {
-    id.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
-}
-
-fn copy_to_backup(
-    src: &Path,
-    backup_root: &Path,
-    rel_path: &str,
-) -> Result<PathBuf, String> {
+fn copy_to_backup(src: &Path, backup_root: &Path, rel_path: &str) -> Result<PathBuf, String> {
     let dst = backup_root.join(rel_path);
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)
@@ -64,6 +51,33 @@ fn copy_to_backup(
     }
     fs::copy(src, &dst).map_err(|e| format!("备份文件 {rel_path} 失败：{e}"))?;
     Ok(dst)
+}
+
+/// Copies `src` to `dst` in a single streaming pass while computing the lowercase hex SHA-256.
+fn copy_and_sha256(src: &Path, dst: &Path) -> Result<String, String> {
+    let mut reader =
+        File::open(src).map_err(|e| format!("打开源文件 {} 失败：{e}", src.display()))?;
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("创建目标目录 {} 失败：{e}", parent.display()))?;
+    }
+    let mut writer =
+        File::create(dst).map_err(|e| format!("写入目标文件 {} 失败：{e}", dst.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("读取文件 {} 失败：{e}", src.display()))?;
+        if n == 0 {
+            break;
+        }
+        writer
+            .write_all(&buf[..n])
+            .map_err(|e| format!("写入文件 {} 失败：{e}", dst.display()))?;
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
 }
 
 fn rollback_all(user_dir: &Path, actions: Vec<RollbackAction>) {
@@ -152,28 +166,61 @@ pub fn execute_install_transaction(
     let mut new_records: Vec<InstalledFileRecord> = Vec::with_capacity(staging_files.len());
     let mut new_paths: HashSet<String> = HashSet::with_capacity(staging_files.len());
 
+    let mut next_manifest = manifest.clone();
     let res: Result<(), String> = (|| {
         for (src_path, raw_rel) in staging_files {
             let rel_path = normalize_rel_path(raw_rel)?;
             new_paths.insert(rel_path.clone());
             let target = user_dir.join(&rel_path);
-            let new_sha = sha256_file(src_path)?;
             let is_user_data = is_user_data_file(&rel_path);
 
             if target.exists() {
                 if !target.is_file() {
                     return Err(format!("目标路径不是常规文件：{}", target.display()));
                 }
+                let old_rec = old_files_map.get(&rel_path);
+                let lengths_differ = match (fs::metadata(&target), fs::metadata(src_path)) {
+                    (Ok(tm), Ok(sm)) => tm.len() != sm.len(),
+                    _ => false,
+                };
+
+                // Fast path when no previous manifest record exists and file lengths already differ:
+                // avoids unnecessary SHA-256 reads on large untouched/user files.
+                if old_rec.is_none() && lengths_differ {
+                    if is_user_data {
+                        copy_to_backup(&target, &user_backup_dir, &rel_path)?;
+                        outcome.preserved_files.push(rel_path.clone());
+                        new_records.push(InstalledFileRecord {
+                            path: rel_path,
+                            sha256: String::new(),
+                            preserve_if_modified: true,
+                        });
+                    } else {
+                        copy_to_backup(&target, &user_backup_dir, &rel_path)?;
+                        let rb = copy_to_backup(&target, rollback_dir, &rel_path)?;
+                        actions.push(RollbackAction::RestoreFromBackup {
+                            target: target.clone(),
+                            backup: rb,
+                        });
+                        let new_sha = copy_and_sha256(src_path, &target)?;
+                        outcome.backed_up_files.push(rel_path.clone());
+                        outcome.updated_count += 1;
+                        new_records.push(InstalledFileRecord {
+                            path: rel_path,
+                            sha256: new_sha,
+                            preserve_if_modified: false,
+                        });
+                    }
+                    continue;
+                }
+
+                let new_sha = sha256_file(src_path)?;
                 let disk_sha = sha256_file(&target)?;
                 if disk_sha == new_sha {
-                    let preserve_flag = old_files_map
-                        .get(&rel_path)
+                    let preserve_flag = old_rec
                         .map(|r| r.preserve_if_modified)
                         .unwrap_or(is_user_data);
-                    let recorded_sha = old_files_map
-                        .get(&rel_path)
-                        .map(|r| r.sha256.clone())
-                        .unwrap_or(new_sha);
+                    let recorded_sha = old_rec.map(|r| r.sha256.clone()).unwrap_or(new_sha);
                     new_records.push(InstalledFileRecord {
                         path: rel_path,
                         sha256: recorded_sha,
@@ -182,8 +229,7 @@ pub fn execute_install_transaction(
                     continue;
                 }
 
-                let matches_old_manifest = old_files_map
-                    .get(&rel_path)
+                let matches_old_manifest = old_rec
                     .map(|r| !r.sha256.is_empty() && r.sha256 == disk_sha)
                     .unwrap_or(false);
 
@@ -204,10 +250,7 @@ pub fn execute_install_transaction(
                 } else if is_user_data {
                     copy_to_backup(&target, &user_backup_dir, &rel_path)?;
                     outcome.preserved_files.push(rel_path.clone());
-                    let preserved_sha = old_files_map
-                        .get(&rel_path)
-                        .map(|r| r.sha256.clone())
-                        .unwrap_or_default();
+                    let preserved_sha = old_rec.map(|r| r.sha256.clone()).unwrap_or_default();
                     new_records.push(InstalledFileRecord {
                         path: rel_path,
                         sha256: preserved_sha,
@@ -231,12 +274,7 @@ pub fn execute_install_transaction(
                     });
                 }
             } else {
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent)
-                        .map_err(|e| format!("创建目标目录 {} 失败：{e}", parent.display()))?;
-                }
-                fs::copy(src_path, &target)
-                    .map_err(|e| format!("安装文件 {rel_path} 失败：{e}"))?;
+                let new_sha = copy_and_sha256(src_path, &target)?;
                 actions.push(RollbackAction::DeleteCreated(target));
                 outcome.installed_count += 1;
                 new_records.push(InstalledFileRecord {
@@ -296,22 +334,14 @@ pub fn execute_install_transaction(
             };
 
             let rendered = apply_recipe_patch_yaml(existing_raw.as_deref(), &pspec.ops);
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("创建补丁目标目录失败：{e}"))?;
-            }
-            let tmp = user_dir.join(format!(".{}.pkgpatch.tmp", rel_target.replace('/', "_")));
-            fs::write(&tmp, rendered)
-                .map_err(|e| format!("写入补丁临时文件 {rel_target} 失败：{e}"))?;
-            fs::rename(&tmp, &target)
-                .map_err(|e| format!("应用配方补丁到 {rel_target} 失败：{e}"))?;
+            write_atomic(&target, &rendered)?;
             patched_list.push(rel_target);
         }
         outcome.patched_files = patched_list.clone();
 
-        // Update manifest entry.
-        manifest.packages.retain(|p| p.id != meta.id);
-        manifest.packages.push(InstalledPackage {
+        // Update manifest entry only after persistence succeeds.
+        next_manifest.packages.retain(|p| p.id != meta.id);
+        next_manifest.packages.push(InstalledPackage {
             id: meta.id.clone(),
             name: meta.name.clone(),
             recipe: meta.recipe.clone(),
@@ -321,7 +351,7 @@ pub fn execute_install_transaction(
             files: new_records,
             patched_files: patched_list,
         });
-        save_manifest(user_dir, manifest)?;
+        save_manifest(user_dir, &next_manifest)?;
         Ok(())
     })();
 
@@ -330,6 +360,7 @@ pub fn execute_install_transaction(
         return Err(err);
     }
 
+    *manifest = next_manifest;
     Ok(outcome)
 }
 
@@ -372,8 +403,7 @@ pub fn execute_uninstall_transaction(
         }
         let disk_sha = sha256_file(&target)?;
         if !rec.sha256.is_empty() && disk_sha == rec.sha256 {
-            fs::remove_file(&target)
-                .map_err(|e| format!("删除文件 {} 失败：{e}", rec.path))?;
+            fs::remove_file(&target).map_err(|e| format!("删除文件 {} 失败：{e}", rec.path))?;
             cleanup_empty_parents(user_dir, target.parent());
             outcome.removed_count += 1;
         } else {

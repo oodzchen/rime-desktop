@@ -1,24 +1,18 @@
 use crate::core::config::RimeConfigState;
-use chrono::Local;
+use crate::core::yaml_io::{CustomPatchDoc, parse_rime_yaml_lenient, write_atomic};
 use serde_yaml_ng::{Mapping, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+pub use crate::core::yaml_io::save_yaml_with_backup;
+
 /// Renders `default.custom.yaml` by merging managed static settings into the existing
 /// file (if any) while preserving all unmanaged keys.
 pub fn render_custom_yaml(existing_raw: Option<&str>, state: &RimeConfigState) -> String {
-    let mut root_map = existing_raw
-        .and_then(|s| serde_yaml_ng::from_str::<Value>(s).ok())
-        .and_then(|v| v.as_mapping().cloned())
-        .unwrap_or_default();
+    let mut doc = CustomPatchDoc::from_raw(existing_raw);
+    let patch_map = doc.patch_mut();
 
-    let mut patch_map = root_map
-        .get(Value::String("patch".into()))
-        .and_then(Value::as_mapping)
-        .cloned()
-        .unwrap_or_default();
-
-    remove_managed_aliases(&mut patch_map, state.schema_modified);
+    remove_managed_aliases(patch_map, state.schema_modified);
 
     // 0. schema_list (updated when user changed active schema)
     if state.schema_modified && !state.schema_list.is_empty() {
@@ -31,7 +25,10 @@ pub fn render_custom_yaml(existing_raw: Option<&str>, state: &RimeConfigState) -
                 Value::Mapping(m)
             })
             .collect();
-        patch_map.insert(Value::String("schema_list".into()), Value::Sequence(schema_seq));
+        patch_map.insert(
+            Value::String("schema_list".into()),
+            Value::Sequence(schema_seq),
+        );
     }
 
     // 1. menu/page_size
@@ -91,7 +88,10 @@ pub fn render_custom_yaml(existing_raw: Option<&str>, state: &RimeConfigState) -
             .iter()
             .map(|rule| {
                 let mut m = Mapping::new();
-                m.insert(Value::String("when".into()), Value::String(rule.when.clone()));
+                m.insert(
+                    Value::String("when".into()),
+                    Value::String(rule.when.clone()),
+                );
                 m.insert(
                     Value::String("accept".into()),
                     Value::String(rule.accept.clone()),
@@ -109,11 +109,7 @@ pub fn render_custom_yaml(existing_raw: Option<&str>, state: &RimeConfigState) -
         );
     }
 
-    root_map.insert(Value::String("patch".into()), Value::Mapping(patch_map));
-
-    let body = serde_yaml_ng::to_string(&Value::Mapping(root_map))
-        .unwrap_or_else(|_| "patch: {}\n".to_string());
-    format!("# Managed by Rime Desktop (unmanaged keys are preserved)\n{body}")
+    doc.render_managed()
 }
 
 /// Renders `<schema_id>.custom.yaml`, optionally updating spelling hints and/or
@@ -123,22 +119,14 @@ pub fn render_schema_custom_yaml(
     show_spelling_hints: Option<bool>,
     switch_resets: &[(usize, i32)],
 ) -> String {
-    let mut root_map = existing_raw
-        .and_then(|s| serde_yaml_ng::from_str::<Value>(s).ok())
-        .and_then(|v| v.as_mapping().cloned())
-        .unwrap_or_default();
-
-    let mut patch_map = root_map
-        .get(Value::String("patch".into()))
-        .and_then(Value::as_mapping)
-        .cloned()
-        .unwrap_or_default();
+    let mut doc = CustomPatchDoc::from_raw(existing_raw);
+    let patch_map = doc.patch_mut();
 
     if let Some(show) = show_spelling_hints {
-        patch_map.remove(Value::String("translator/spelling_hints".into()));
-        patch_map.remove(Value::String("translator/always_show_comments".into()));
-        remove_nested_key(&mut patch_map, &["translator", "spelling_hints"]);
-        remove_nested_key(&mut patch_map, &["translator", "always_show_comments"]);
+        patch_map.remove("translator/spelling_hints");
+        patch_map.remove("translator/always_show_comments");
+        remove_nested_key(patch_map, &["translator", "spelling_hints"]);
+        remove_nested_key(patch_map, &["translator", "always_show_comments"]);
 
         patch_map.insert(
             Value::String("translator/spelling_hints".into()),
@@ -152,9 +140,9 @@ pub fn render_schema_custom_yaml(
 
     for &(idx, reset_val) in switch_resets {
         let key_str = format!("switches/@{idx}/reset");
-        patch_map.remove(Value::String(key_str.clone()));
+        patch_map.remove(key_str.as_str());
         let idx_seg = format!("@{idx}");
-        if let Some(Value::Mapping(sw_map)) = patch_map.get_mut(&Value::String("switches".into())) {
+        if let Some(Value::Mapping(sw_map)) = patch_map.get_mut("switches") {
             remove_nested_key(sw_map, &[&idx_seg, "reset"]);
         }
         patch_map.insert(
@@ -163,11 +151,7 @@ pub fn render_schema_custom_yaml(
         );
     }
 
-    root_map.insert(Value::String("patch".into()), Value::Mapping(patch_map));
-
-    let body = serde_yaml_ng::to_string(&Value::Mapping(root_map))
-        .unwrap_or_else(|_| "patch: {}\n".to_string());
-    format!("# Managed by Rime Desktop (unmanaged keys are preserved)\n{body}")
+    doc.render_managed()
 }
 
 /// Renders `<schema_id>.custom.yaml` updating only candidate spelling-hint settings
@@ -186,38 +170,20 @@ pub fn render_frontend_custom_yaml(
     existing_raw: Option<&str>,
     entries: &[(String, Value)],
 ) -> String {
-    let mut root_map = existing_raw
-        .and_then(|raw| serde_yaml_ng::from_str::<Value>(raw).ok())
-        .and_then(|v| match v {
-            Value::Mapping(m) => Some(m),
-            _ => None,
-        })
-        .unwrap_or_default();
-
-    let mut patch_map = match root_map.remove(Value::String("patch".into())) {
-        Some(Value::Mapping(m)) => m,
-        _ => Mapping::new(),
-    };
+    let mut doc = CustomPatchDoc::from_raw(existing_raw);
+    let patch_map = doc.patch_mut();
 
     for (key_path, val) in entries {
-        if let Some(sub_key) = key_path.strip_prefix("style/") {
-            if matches!(patch_map.get(Value::String("style".into())), Some(Value::Mapping(_))) {
-                if let Some(Value::Mapping(style_map)) =
-                    patch_map.get_mut(Value::String("style".into()))
-                {
-                    style_map.insert(Value::String(sub_key.to_string()), val.clone());
-                    continue;
-                }
-            }
+        if let Some(sub_key) = key_path.strip_prefix("style/")
+            && let Some(Value::Mapping(style_map)) = patch_map.get_mut("style")
+        {
+            style_map.insert(Value::String(sub_key.to_string()), val.clone());
+            continue;
         }
         patch_map.insert(Value::String(key_path.clone()), val.clone());
     }
 
-    root_map.insert(Value::String("patch".into()), Value::Mapping(patch_map));
-
-    let body = serde_yaml_ng::to_string(&Value::Mapping(root_map))
-        .unwrap_or_else(|_| "patch: {}\n".to_string());
-    format!("# Managed by Rime Desktop (unmanaged keys are preserved)\n{body}")
+    doc.render_managed()
 }
 
 fn remove_managed_aliases(patch: &mut Mapping, include_schema_list: bool) {
@@ -267,35 +233,6 @@ fn remove_nested_key(map: &mut Mapping, path: &[&str]) {
     }
 }
 
-/// Atomically writes a named YAML file in `user_dir` with a timestamped backup first.
-pub fn save_yaml_with_backup(
-    user_dir: &Path,
-    filename: &str,
-    new_content: &str,
-) -> Result<Option<PathBuf>, String> {
-    fs::create_dir_all(user_dir)
-        .map_err(|e| format!("无法创建 Rime 配置目录 {}：{e}", user_dir.display()))?;
-
-    let target = user_dir.join(filename);
-    let mut backup_path = None;
-
-    if target.is_file() {
-        let backup_dir = user_dir.join(".rime-desktop-backups");
-        fs::create_dir_all(&backup_dir).map_err(|e| format!("无法创建备份目录：{e}"))?;
-        let ts = Local::now().format("%Y%m%d-%H%M%S");
-        let stem = filename.trim_end_matches(".yaml");
-        let dst = backup_dir.join(format!("{stem}.{ts}.yaml"));
-        fs::copy(&target, &dst).map_err(|e| format!("备份现有配置失败：{e}"))?;
-        backup_path = Some(dst);
-    }
-
-    let tmp = user_dir.join(format!(".{filename}.tmp"));
-    fs::write(&tmp, new_content).map_err(|e| format!("写入临时文件失败：{e}"))?;
-    fs::rename(&tmp, &target).map_err(|e| format!("保存 {filename} 失败：{e}"))?;
-
-    Ok(backup_path)
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub enum RecipePatchOp {
     /// Directly writes/merges key-value entries under `patch:` (e.g. `grammar`, `translator/contextual_suggestions`).
@@ -339,79 +276,54 @@ fn apply_append_list_items(patch_map: &mut Mapping, raw_path: &str, items: &[Val
 /// Applies `plum` recipe `patch_files` operations non-destructively onto an existing
 /// `*.custom.yaml` file while preserving all unmanaged top-level and `patch:` keys.
 pub fn apply_recipe_patch_yaml(existing_raw: Option<&str>, ops: &[RecipePatchOp]) -> String {
-    let mut root_map = existing_raw
-        .and_then(|s| serde_yaml_ng::from_str::<Value>(s).ok())
-        .and_then(|v| v.as_mapping().cloned())
-        .unwrap_or_default();
-
-    let mut patch_map = root_map
-        .get(Value::String("patch".into()))
-        .and_then(Value::as_mapping)
-        .cloned()
-        .unwrap_or_default();
+    let mut doc = CustomPatchDoc::from_raw(existing_raw);
+    let patch_map = doc.patch_mut();
 
     for op in ops {
         match op {
             RecipePatchOp::SetKey { key, value } => {
-                if key == "schema_list" {
-                    if let Some(new_seq) = value.as_sequence() {
-                        let schema_key = Value::String("schema_list".into());
-                        if let Some(Value::Sequence(existing_seq)) = patch_map.get_mut(&schema_key)
-                        {
-                            append_unique_items(existing_seq, new_seq);
-                        } else {
-                            patch_map.insert(schema_key, Value::Sequence(new_seq.clone()));
-                        }
-                        continue;
+                if key == "schema_list"
+                    && let Some(new_seq) = value.as_sequence()
+                {
+                    let schema_key = Value::String("schema_list".into());
+                    if let Some(Value::Sequence(existing_seq)) = patch_map.get_mut(&schema_key) {
+                        append_unique_items(existing_seq, new_seq);
+                    } else {
+                        patch_map.insert(schema_key, Value::Sequence(new_seq.clone()));
                     }
+                    continue;
                 }
-                if let Some(base_path) = key.strip_suffix("/+") {
-                    if let Some(new_seq) = value.as_sequence() {
-                        apply_append_list_items(&mut patch_map, base_path, new_seq);
-                        continue;
-                    }
+                if let Some(base_path) = key.strip_suffix("/+")
+                    && let Some(new_seq) = value.as_sequence()
+                {
+                    apply_append_list_items(patch_map, base_path, new_seq);
+                    continue;
                 }
                 patch_map.insert(Value::String(key.clone()), value.clone());
             }
             RecipePatchOp::AppendListItem { path, item } => {
-                apply_append_list_items(&mut patch_map, path, std::slice::from_ref(item));
+                apply_append_list_items(patch_map, path, std::slice::from_ref(item));
             }
             RecipePatchOp::AppendListItems { path, items } => {
-                apply_append_list_items(&mut patch_map, path, items);
+                apply_append_list_items(patch_map, path, items);
             }
         }
     }
 
-    root_map.insert(Value::String("patch".into()), Value::Mapping(patch_map));
-
-    let body = serde_yaml_ng::to_string(&Value::Mapping(root_map))
-        .unwrap_or_else(|_| "patch: {}\n".to_string());
-    format!("# Managed by Rime Desktop (unmanaged keys are preserved)\n{body}")
+    doc.render_managed()
 }
 
 /// Updates `patch/schema_list` in `default.custom.yaml` to the given valid schema IDs
 /// while preserving all other unmanaged keys, creating a timestamped backup first.
-pub fn save_sanitized_schema_list(
-    user_dir: &Path,
-    valid_schemas: &[String],
-) -> Result<(), String> {
+pub fn save_sanitized_schema_list(user_dir: &Path, valid_schemas: &[String]) -> Result<(), String> {
     let custom_path = user_dir.join("default.custom.yaml");
     let existing_raw = fs::read_to_string(&custom_path).ok();
 
-    let mut root_map = existing_raw
-        .as_deref()
-        .and_then(|s| serde_yaml_ng::from_str::<Value>(s).ok())
-        .and_then(|v| v.as_mapping().cloned())
-        .unwrap_or_default();
+    let mut doc = CustomPatchDoc::from_raw(existing_raw.as_deref());
+    let patch_map = doc.patch_mut();
 
-    let mut patch_map = root_map
-        .get(Value::String("patch".into()))
-        .and_then(Value::as_mapping)
-        .cloned()
-        .unwrap_or_default();
-
-    patch_map.remove(Value::String("schema_list".into()));
-    patch_map.remove(Value::String("schema_list/+".into()));
+    patch_map.remove("schema_list");
+    patch_map.remove("schema_list/+");
 
     let schema_seq: Vec<Value> = valid_schemas
         .iter()
@@ -421,13 +333,12 @@ pub fn save_sanitized_schema_list(
             Value::Mapping(m)
         })
         .collect();
-    patch_map.insert(Value::String("schema_list".into()), Value::Sequence(schema_seq));
-    root_map.insert(Value::String("patch".into()), Value::Mapping(patch_map));
+    patch_map.insert(
+        Value::String("schema_list".into()),
+        Value::Sequence(schema_seq),
+    );
 
-    let body = serde_yaml_ng::to_string(&Value::Mapping(root_map))
-        .unwrap_or_else(|_| "patch: {}\n".to_string());
-    let rendered = format!("# Managed by Rime Desktop (unmanaged keys are preserved)\n{body}");
-
+    let rendered = doc.render_managed();
     if existing_raw.as_deref().unwrap_or("").trim() == rendered.trim() {
         return Ok(());
     }
@@ -435,88 +346,76 @@ pub fn save_sanitized_schema_list(
     Ok(())
 }
 
-pub fn save_custom_yaml(
-    user_dir: &Path,
-    new_content: &str,
-) -> Result<Option<PathBuf>, String> {
+pub fn save_custom_yaml(user_dir: &Path, new_content: &str) -> Result<Option<PathBuf>, String> {
     save_yaml_with_backup(user_dir, "default.custom.yaml", new_content)
+}
+
+/// Atomically updates `var/previously_selected_schema` and/or `var/option/<name>` inside
+/// `user.yaml` in a single read-modify-write pass while preserving all existing fields.
+pub fn update_user_yaml(
+    user_dir: &Path,
+    selected_schema: Option<&str>,
+    options: &[(String, bool)],
+) -> Result<(), String> {
+    let valid_schema = selected_schema.filter(|s| !s.is_empty());
+    if valid_schema.is_none() && options.is_empty() {
+        return Ok(());
+    }
+
+    let path = user_dir.join("user.yaml");
+    let mut root_map = fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| parse_rime_yaml_lenient(&s).ok())
+        .and_then(|v| match v {
+            Value::Mapping(m) => Some(m),
+            _ => None,
+        })
+        .unwrap_or_default();
+
+    let mut var_map = match root_map.remove("var") {
+        Some(Value::Mapping(m)) => m,
+        _ => Mapping::new(),
+    };
+
+    if let Some(schema_id) = valid_schema {
+        var_map.insert(
+            Value::String("previously_selected_schema".into()),
+            Value::String(schema_id.to_string()),
+        );
+    }
+
+    if !options.is_empty() {
+        let mut option_map = match var_map.remove("option") {
+            Some(Value::Mapping(m)) => m,
+            _ => Mapping::new(),
+        };
+        for (name, val) in options {
+            option_map.insert(Value::String(name.clone()), Value::Bool(*val));
+        }
+        var_map.insert(Value::String("option".into()), Value::Mapping(option_map));
+    }
+
+    root_map.insert(Value::String("var".into()), Value::Mapping(var_map));
+
+    let body = serde_yaml_ng::to_string(&Value::Mapping(root_map))
+        .map_err(|e| format!("序列化 user.yaml 失败：{e}"))?;
+    write_atomic(&path, &body)
 }
 
 /// Updates only `var/previously_selected_schema` inside `user.yaml` when the active schema changed.
 pub fn save_previously_selected_schema(user_dir: &Path, schema_id: &str) -> Result<(), String> {
-    if schema_id.is_empty() {
-        return Ok(());
-    }
-    let path = user_dir.join("user.yaml");
-    let mut root_map = fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_yaml_ng::from_str::<Value>(&s).ok())
-        .and_then(|v| v.as_mapping().cloned())
-        .unwrap_or_default();
-
-    let mut var_map = root_map
-        .get(Value::String("var".into()))
-        .and_then(Value::as_mapping)
-        .cloned()
-        .unwrap_or_default();
-
-    var_map.insert(
-        Value::String("previously_selected_schema".into()),
-        Value::String(schema_id.to_string()),
-    );
-    root_map.insert(Value::String("var".into()), Value::Mapping(var_map));
-
-    let body = serde_yaml_ng::to_string(&Value::Mapping(root_map))
-        .map_err(|e| format!("序列化 user.yaml 失败：{e}"))?;
-    let tmp = user_dir.join(".user.yaml.tmp");
-    fs::write(&tmp, body).map_err(|e| format!("写入 user.yaml 临时文件失败：{e}"))?;
-    fs::rename(&tmp, &path).map_err(|e| format!("保存 user.yaml 失败：{e}"))?;
-    Ok(())
+    update_user_yaml(user_dir, Some(schema_id), &[])
 }
 
 /// Updates `var/option/<name>` entries inside `user.yaml` while preserving all existing fields.
 pub fn save_user_yaml_options(user_dir: &Path, updates: &[(String, bool)]) -> Result<(), String> {
-    if updates.is_empty() {
-        return Ok(());
-    }
-    let path = user_dir.join("user.yaml");
-    let mut root_map = fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_yaml_ng::from_str::<Value>(&s).ok())
-        .and_then(|v| v.as_mapping().cloned())
-        .unwrap_or_default();
-
-    let mut var_map = root_map
-        .get(Value::String("var".into()))
-        .and_then(Value::as_mapping)
-        .cloned()
-        .unwrap_or_default();
-
-    let mut option_map = var_map
-        .get(Value::String("option".into()))
-        .and_then(Value::as_mapping)
-        .cloned()
-        .unwrap_or_default();
-
-    for (name, val) in updates {
-        option_map.insert(Value::String(name.clone()), Value::Bool(*val));
-    }
-
-    var_map.insert(Value::String("option".into()), Value::Mapping(option_map));
-    root_map.insert(Value::String("var".into()), Value::Mapping(var_map));
-
-    let body = serde_yaml_ng::to_string(&Value::Mapping(root_map))
-        .map_err(|e| format!("序列化 user.yaml 失败：{e}"))?;
-    let tmp = user_dir.join(".user.yaml.tmp");
-    fs::write(&tmp, body).map_err(|e| format!("写入 user.yaml 临时文件失败：{e}"))?;
-    fs::rename(&tmp, &path).map_err(|e| format!("保存 user.yaml 失败：{e}"))?;
-    Ok(())
+    update_user_yaml(user_dir, None, updates)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::config::{load_effective_config, KeyBindingRule};
+    use crate::core::config::{KeyBindingRule, load_effective_config};
 
     #[test]
     fn preserves_schema_list_and_promotes_selected_schema() {
@@ -546,8 +445,12 @@ patch:
         cfg.select_active_schema("rime_ice".to_string());
         cfg.page_size = 7;
         cfg.digit_separator_ascii = false;
-        cfg.extra_bindings
-            .push(KeyBindingRule::new("has_menu", "Control+p", "send", "Page_Up"));
+        cfg.extra_bindings.push(KeyBindingRule::new(
+            "has_menu",
+            "Control+p",
+            "send",
+            "Page_Up",
+        ));
 
         let rendered = render_custom_yaml(Some(existing), &cfg);
         assert!(rendered.contains("custom_user_flag: true"));
@@ -584,7 +487,10 @@ patch:
     - schema: luna_pinyin_simp
 "#;
         let mut schema_entry = Mapping::new();
-        schema_entry.insert(Value::String("schema".into()), Value::String("rime_ice".into()));
+        schema_entry.insert(
+            Value::String("schema".into()),
+            Value::String("rime_ice".into()),
+        );
 
         let mut dup_entry = Mapping::new();
         dup_entry.insert(
@@ -662,7 +568,10 @@ var:
 
         save_user_yaml_options(
             &tmp,
-            &[("ascii_punct".to_string(), true), ("emoji".to_string(), false)],
+            &[
+                ("ascii_punct".to_string(), true),
+                ("emoji".to_string(), false),
+            ],
         )
         .unwrap();
 

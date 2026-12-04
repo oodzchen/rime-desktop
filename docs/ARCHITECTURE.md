@@ -82,7 +82,7 @@ flowchart TD
 
 ## 3. Core Components & Responsibilities
 
-### 3.1 Platform Adapter Layer (`src/platform.rs`)
+- **Platform Adapter Layer (`src/platform/`)**: OS-specific directory detection, CJK font matching, application settings persistence, deployment triggers, and Fcitx5 D-Bus integration (`fcitx5.rs`).
 
 Rime shares an identical YAML configuration format across platforms, differing only in **directory paths**, **deployment triggers**, and **preferred CJK UI fonts**.
 
@@ -127,12 +127,12 @@ Mirrors Rime's configuration layering (`default.yaml` baseline + `default.custom
 
 ## 4. UI & Rendering Architecture (Slint)
 
-- **Declarative Native UI (`ui/app.slint`)**: Built with Slint 1.19 (`std-widgets.slint` + custom `KeyCaptureButton`, `BinaryRadio`, and `NavItem` components), using a unified `control-height: 32px` across all buttons, inputs, comboboxes, and spinboxes, and subtle hairline borders (`Palette.border.transparentize(0.6)`).
+- **Declarative Native UI (`ui/`)**: Built with Slint 1.19 (`std-widgets.slint` + modular `ui/types.slint`, `ui/components/common.slint`, and per-tab views under `ui/views/`), using a unified `control-height: 32px` across all buttons, inputs, comboboxes, and spinboxes, and subtle hairline borders (`Palette.border.transparentize(0.6)`).
 - **Live IME Test Box**: Right-aligned 30%-width `LineEdit` in the top bar for immediately testing schema, punctuation, candidate count, and keybinding changes right inside the app.
 - **Rendering & Binary Footprint**:
   - Default release builds bundle `winit` + `femtovg` + `software` fallback + `accessibility` + `system-tray` with zero Qt/GTK/WebView runtime dependencies (~22 MB unoptimized-for-size, ~14–16 MB with `opt-level = "z"`, `lto = "fat"`, `panic = "abort"`).
   - Optional `--features skia` enables the Skia renderer for enhanced CJK subpixel/hinting fidelity where desired.
-- **Licensing**: Licensed under **GPL-3.0-or-later** (compatible with Slint's GPLv3 license and the Fcitx5/Rime ecosystem).
+- **Licensing**: Licensed under **BSD-3-Clause** (see `Cargo.toml` and `LICENSE`).
 
 ---
 
@@ -244,7 +244,7 @@ packages:
 ```text
 rime-desktop/
 ├── Cargo.toml                  # Rust crate manifest & Slint features
-├── build.rs                    # Compiles ui/*.slint via slint-build
+├── build.rs                    # Compiles ui/app.slint via slint-build
 ├── README.md                   # Quickstart & build/run instructions
 ├── docs/
 │   └── ARCHITECTURE.md         # This technical architecture document
@@ -252,15 +252,33 @@ rime-desktop/
 │   ├── rime-desktop.desktop    # Linux Freedesktop desktop launcher
 │   └── install.sh              # User-local Linux install script
 ├── src/
-│   ├── main.rs                 # Entry point, Slint window & callback wiring
-│   ├── platform.rs             # Cross-platform profile/font detection & deploy triggers
+│   ├── main.rs                 # Minimal binary entrypoint (--inspect / --setup / GUI)
+│   ├── app/
+│   │   ├── mod.rs              # Application bootstrap & CLI inspect runner
+│   │   ├── state.rs            # AppState, persistence orchestration & lazy advanced cache
+│   │   ├── viewmodel.rs        # Slint global state projection & static option injection
+│   │   ├── worker.rs           # Background deploy & package worker tasks
+│   │   ├── keymap.rs           # Slint key event -> canonical Rime keysym mapper
+│   │   └── controllers/        # Per-view UI callback coordinators (setup/general/keys/packages/advanced)
+│   ├── platform/
+│   │   ├── mod.rs              # Cross-platform profile/font detection & deploy triggers
+│   │   ├── app_settings.rs     # App settings persistence (settings.yaml)
+│   │   └── fcitx5.rs           # Fcitx5 D-Bus helper & generation-guarded post-deploy sync
 │   └── core/
 │       ├── mod.rs              # Core module exports
-│       ├── schema.rs           # *.schema.yaml discovery & localized name resolver
-│       ├── config.rs           # Effective static Rime configuration loader
-│       └── patch.rs            # Non-destructive *.custom.yaml patcher & atomic backup
+│       ├── types.rs            # Platform-independent domain value types
+│       ├── yaml_io.rs          # Atomic file writes, backup, lenient YAML parser & CustomPatchDoc
+│       ├── schema.rs           # Streaming *.schema.yaml discovery & localized name resolver
+│       ├── config.rs           # Effective static Rime configuration, frontend style & option truth tables
+│       ├── patch.rs            # Non-destructive *.custom.yaml / user.yaml patcher
+│       ├── advanced/           # Full-field form discovery, flattening, controls, i18n & save
+│       └── packages/           # plum-compatible package registry, fetcher, parser & atomic transaction
 └── ui/
-    └── app.slint               # Slint declarative UI (Setup Gate, General, Key Bindings)
+    ├── app.slint               # Top-level MainWindow shell & global re-exports
+    ├── types.slint             # Shared structs, enums, Theme & per-tab Slint globals
+    ├── components/
+    │   └── common.slint        # Reusable UI primitives (NavItem, KeyCaptureButton, BinaryRadio, FormRow, ModalDialog)
+    └── views/                  # Per-tab views (setup, general, keys, packages, advanced, about)
 ```
 
 ---
@@ -276,14 +294,14 @@ rime-desktop/
 - [x] Top-bar live IME test input box and OS-matched Simplified Chinese font family detection.
 - [x] Automatic timestamped backups under `.rime-desktop-backups/` and one-click **Save & Deploy**.
 
-### Phase 2 — `plum`-Compatible Package & Recipe Manager (Next)
-- [ ] Implement `src/core/packages/` (`RecipeRegistry`, `ArchiveFetcher`, `RecipeParser`, `InstallTransaction`, `.rime-desktop-packages.yaml`).
-- [ ] Add a **Packages (方案库)** navigation tab with curated distributions (`rime-ice`, `oh-my-rime`, `rime_wanxiang`, language models) and custom `owner/repo` input.
-- [ ] Support mirror/proxy configuration, download progress bars, cancellation, one-click update checks, and clean uninstall.
+### Phase 2 — `plum`-Compatible Package & Recipe Manager (Completed)
+- [x] Implement `src/core/packages/` (`RecipeRegistry`, `ArchiveFetcher`, `RecipeParser`, `InstallTransaction`, `.rime-desktop-packages.yaml`).
+- [x] Add a **Packages (方案库)** navigation tab with curated distributions (`rime-ice`, `oh-my-rime`, `rime_wanxiang`, language models) and custom `owner/repo` input.
+- [x] Support mirror/proxy configuration, download progress bars, cancellation, one-click update checks, and clean uninstall.
 
 ### Phase 3 — Frontend Extensions & Ecosystem Polish
-- [ ] Frontend-specific static config editors: `fcitx5.yaml` (`app_options`), `weasel.custom.yaml`, `squirrel.custom.yaml`.
+- [x] Frontend-specific static config editors: `weasel.custom.yaml`, `squirrel.custom.yaml`, `ibus_rime.custom.yaml`, plus full-field Advanced YAML editor (`src/core/advanced/`).
 - [ ] Comment-preserving CST YAML patcher (retaining inline comments in hand-edited `*.custom.yaml`).
 - [ ] Personal dictionary (`custom_phrase.txt`, `*.dict.yaml`) search & table editor.
-- [ ] Release size optimization (`opt-level = "z"`, `lto = "fat"`, `panic = "abort"`) and CI cross-platform builds (Linux, macOS, Windows).
+- [x] Release size optimization (`lto = "thin"`, `strip = true`, `codegen-units = 1`) and CI cross-platform builds (Linux, macOS, Windows).
 - [ ] Optional upstream D-Bus runtime option API integration for `fcitx5-rime` (`GetOption` / `SetOption` / `OptionChanged`) when available.

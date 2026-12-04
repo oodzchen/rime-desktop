@@ -1,0 +1,352 @@
+import { Button, ComboBox, GroupBox, LineEdit, ScrollView, SpinBox, Switch, VerticalBox } from "std-widgets.slint";
+import { BinaryRadio, FormRow, KeyCaptureButton } from "../components/common.slint";
+import { GeneralState, SetupState, Theme } from "../types.slint";
+
+export component GeneralView inherits ScrollView {
+    VerticalBox {
+        padding: 16px;
+        spacing: 14px;
+        alignment: start;
+
+        Text {
+            text: "通用设置";
+            font-size: 15px;
+            font-weight: 700;
+        }
+
+        // 目录
+        GroupBox {
+            title: "目录";
+
+            VerticalBox {
+                spacing: 10px;
+
+                FormRow {
+                    label: "配置来源：";
+                    label-width: 110px;
+                    row-spacing: 12px;
+
+                    ComboBox {
+                        width: 240px;
+                        height: Theme.control-height;
+                        model: SetupState.preset-labels;
+                        current-index <=> SetupState.selected-preset-index;
+                        selected(_) => {
+                            SetupState.preset-selected(SetupState.selected-preset-index);
+                        }
+                    }
+                }
+
+                FormRow {
+                    label: "配置目录：";
+                    label-width: 114px;
+                    row-spacing: 8px;
+
+                    LineEdit {
+                        horizontal-stretch: 1;
+                        height: Theme.control-height;
+                        read-only: !SetupState.is-custom-dir;
+                        placeholder-text: "请输入或选择目录路径";
+                        text <=> SetupState.dir-input;
+                    }
+                    if SetupState.is-custom-dir : Button {
+                        height: Theme.control-height;
+                        text: "浏览";
+                        clicked => { SetupState.browse-directory-clicked(); }
+                    }
+                    Button {
+                        height: Theme.control-height;
+                        text: "保存并重载";
+                        primary: true;
+                        clicked => { SetupState.apply-directory-clicked(); }
+                    }
+                }
+            }
+        }
+
+        // 方案
+        GroupBox {
+            title: "方案";
+
+            VerticalBox {
+                spacing: 10px;
+
+                FormRow {
+                    label: "当前方案：";
+                    ComboBox {
+                        width: 240px;
+                        height: Theme.control-height;
+                        model: GeneralState.schema-options;
+                        current-index <=> GeneralState.active-schema-index;
+                        selected(_) => { GeneralState.active-schema-changed(GeneralState.active-schema-index); }
+                    }
+                }
+
+                FormRow {
+                    label: "每页候选词个数：";
+                    SpinBox {
+                        width: 110px;
+                        height: Theme.control-height;
+                        minimum: 1;
+                        maximum: 10;
+                        value <=> GeneralState.page-size;
+                        edited(v) => { GeneralState.page-size-changed(v); }
+                    }
+                }
+
+                FormRow {
+                    label: "方案选单快捷键：";
+                    KeyCaptureButton {
+                        width: 240px;
+                        value: GeneralState.switcher-hotkey;
+                        capturing <=> GeneralState.capturing-switcher-hotkey;
+                        key-captured(t, c, s, a, m) => {
+                            GeneralState.switcher-hotkey-captured(t, c, s, a, m);
+                        }
+                    }
+                }
+
+                FormRow {
+                    label: "数字后标点直出：";
+                    BinaryRadio {
+                        label-a: "开启";
+                        label-b: "关闭";
+                        selected-b: !GeneralState.opt-digit-separator-ascii;
+                        changed(off) => { GeneralState.opt-digit-separator-ascii-changed(!off); }
+                    }
+                }
+
+                FormRow {
+                    label: "候选词拼音提示：";
+                    BinaryRadio {
+                        label-a: "显示";
+                        label-b: "关闭";
+                        selected-b: !GeneralState.opt-spelling-hints;
+                        changed(off) => { GeneralState.opt-spelling-hints-changed(!off); }
+                    }
+                }
+
+                if GeneralState.has-sw-ascii-mode || GeneralState.has-sw-ascii-punct || GeneralState.has-sw-traditional || GeneralState.has-sw-emoji || GeneralState.has-sw-full-shape || GeneralState.has-sw-single-char : Rectangle {
+                    height: 1px;
+                    background: Theme.subtle-border;
+                }
+
+                if GeneralState.has-sw-ascii-mode || GeneralState.has-sw-ascii-punct || GeneralState.has-sw-traditional || GeneralState.has-sw-emoji || GeneralState.has-sw-full-shape || GeneralState.has-sw-single-char : Text {
+                    text: "默认开关状态（随当前方案支持项显示，保存并部署后生效）：";
+                    font-size: 12px;
+                    opacity: 0.72;
+                }
+
+                if GeneralState.has-sw-ascii-mode : FormRow {
+                    label: "中英文模式：";
+                    BinaryRadio {
+                        label-a: "中文";
+                        label-b: "英文";
+                        selected-b: GeneralState.opt-sw-ascii-mode;
+                        changed(v) => { GeneralState.opt-sw-ascii-mode-changed(v); }
+                    }
+                }
+
+                if GeneralState.has-sw-ascii-punct : FormRow {
+                    label: "中英文标点：";
+                    BinaryRadio {
+                        label-a: "中文标点";
+                        label-b: "英文标点";
+                        selected-b: GeneralState.opt-sw-ascii-punct;
+                        changed(v) => { GeneralState.opt-sw-ascii-punct-changed(v); }
+                    }
+                }
+
+                if GeneralState.has-sw-traditional : FormRow {
+                    label: "繁简体：";
+                    BinaryRadio {
+                        label-a: "简体";
+                        label-b: "繁体";
+                        selected-b: GeneralState.opt-sw-traditional;
+                        changed(v) => { GeneralState.opt-sw-traditional-changed(v); }
+                    }
+                }
+
+                if GeneralState.has-sw-emoji : FormRow {
+                    label: "表情符号：";
+                    BinaryRadio {
+                        label-a: "开启";
+                        label-b: "关闭";
+                        selected-b: !GeneralState.opt-sw-emoji;
+                        changed(off) => { GeneralState.opt-sw-emoji-changed(!off); }
+                    }
+                }
+
+                if GeneralState.has-sw-full-shape : FormRow {
+                    label: "半角全角：";
+                    BinaryRadio {
+                        label-a: "半角";
+                        label-b: "全角";
+                        selected-b: GeneralState.opt-sw-full-shape;
+                        changed(v) => { GeneralState.opt-sw-full-shape-changed(v); }
+                    }
+                }
+
+                if GeneralState.has-sw-single-char : FormRow {
+                    label: "单字模式：";
+                    BinaryRadio {
+                        label-a: "正常";
+                        label-b: "单字";
+                        selected-b: GeneralState.opt-sw-single-char;
+                        changed(v) => { GeneralState.opt-sw-single-char-changed(v); }
+                    }
+                }
+            }
+        }
+
+        // 外观与候选框（小狼毫 / 鼠须管 / IBus）
+        if GeneralState.has-frontend-style : GroupBox {
+            title: "外观与候选框";
+
+            VerticalBox {
+                spacing: 10px;
+
+                FormRow {
+                    label: "候选词排列方向：";
+                    BinaryRadio {
+                        label-a: "横向排列";
+                        label-b: "纵向排列";
+                        selected-b: !GeneralState.style-horizontal;
+                        changed(vertical) => { GeneralState.style-horizontal-changed(!vertical); }
+                    }
+                }
+
+                FormRow {
+                    label: "行内编码预览：";
+                    BinaryRadio {
+                        label-a: "行内嵌入";
+                        label-b: "独立候选框";
+                        selected-b: !GeneralState.style-inline-preedit;
+                        changed(standalone) => { GeneralState.style-inline-preedit-changed(!standalone); }
+                    }
+                }
+
+                if GeneralState.style-color-scheme-options.length > 0 : FormRow {
+                    label: "配色方案：";
+                    ComboBox {
+                        width: 240px;
+                        height: Theme.control-height;
+                        model: GeneralState.style-color-scheme-options;
+                        current-index <=> GeneralState.style-color-scheme-index;
+                        selected(_) => {
+                            GeneralState.style-color-scheme-changed(GeneralState.style-color-scheme-index);
+                        }
+                    }
+                }
+
+                if GeneralState.style-supports-font-point : FormRow {
+                    label: "候选词字号：";
+                    SpinBox {
+                        width: 110px;
+                        height: Theme.control-height;
+                        minimum: 6;
+                        maximum: 72;
+                        value <=> GeneralState.style-font-point;
+                        edited(v) => { GeneralState.style-font-point-changed(v); }
+                    }
+                }
+
+                if GeneralState.style-is-weasel : FormRow {
+                    label: "候选框滚轮行为：";
+                    BinaryRadio {
+                        label-a: "滚动翻页";
+                        label-b: "滚动选词";
+                        selected-b: !GeneralState.style-paging-on-scroll;
+                        changed(select_next) => {
+                            GeneralState.style-paging-on-scroll-changed(!select_next);
+                        }
+                    }
+                }
+
+                if GeneralState.style-is-weasel : FormRow {
+                    label: "显示独立托盘图标：";
+                    BinaryRadio {
+                        label-a: "开启";
+                        label-b: "关闭";
+                        selected-b: !GeneralState.style-display-tray-icon;
+                        changed(off) => {
+                            GeneralState.style-display-tray-icon-changed(!off);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 修饰键
+        GroupBox {
+            title: "修饰键";
+
+            VerticalBox {
+                spacing: 10px;
+
+                FormRow {
+                    label: "Caps Lock 保持传统大写锁定：";
+                    Switch {
+                        checked <=> GeneralState.good-old-caps-lock;
+                        toggled => { GeneralState.good-old-caps-toggled(GeneralState.good-old-caps-lock); }
+                    }
+                }
+
+                FormRow {
+                    label: "Caps Lock 行为：";
+                    ComboBox {
+                        width: 240px;
+                        height: Theme.control-height;
+                        model: GeneralState.caps-lock-options;
+                        current-index <=> GeneralState.caps-lock-index;
+                        selected(_) => { GeneralState.caps-lock-changed(GeneralState.caps-lock-index); }
+                    }
+                }
+
+                FormRow {
+                    label: "左 Shift：";
+                    ComboBox {
+                        width: 240px;
+                        height: Theme.control-height;
+                        model: GeneralState.modifier-options;
+                        current-index <=> GeneralState.shift-l-index;
+                        selected(_) => { GeneralState.shift-l-changed(GeneralState.shift-l-index); }
+                    }
+                }
+
+                FormRow {
+                    label: "右 Shift：";
+                    ComboBox {
+                        width: 240px;
+                        height: Theme.control-height;
+                        model: GeneralState.modifier-options;
+                        current-index <=> GeneralState.shift-r-index;
+                        selected(_) => { GeneralState.shift-r-changed(GeneralState.shift-r-index); }
+                    }
+                }
+
+                FormRow {
+                    label: "左 Ctrl：";
+                    ComboBox {
+                        width: 240px;
+                        height: Theme.control-height;
+                        model: GeneralState.modifier-options;
+                        current-index <=> GeneralState.control-l-index;
+                        selected(_) => { GeneralState.control-l-changed(GeneralState.control-l-index); }
+                    }
+                }
+
+                FormRow {
+                    label: "右 Ctrl：";
+                    ComboBox {
+                        width: 240px;
+                        height: Theme.control-height;
+                        model: GeneralState.modifier-options;
+                        current-index <=> GeneralState.control-r-index;
+                        selected(_) => { GeneralState.control-r-changed(GeneralState.control-r-index); }
+                    }
+                }
+            }
+        }
+    }
+}

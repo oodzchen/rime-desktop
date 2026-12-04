@@ -1,6 +1,7 @@
 use serde_yaml_ng::Value;
 use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -172,9 +173,8 @@ fn scan_dir(dir: &Path, is_user: bool, out: &mut HashMap<String, SchemaEntry>) {
 }
 
 fn parse_schema_file(path: &Path, fallback_id: &str, is_user: bool) -> Option<SchemaEntry> {
-    let raw = fs::read_to_string(path).ok()?;
-    let (schema_id, raw_name) = parse_schema_header(&raw)
-        .unwrap_or_else(|| (fallback_id.to_string(), None));
+    let (schema_id, raw_name) =
+        read_schema_header_streaming(path)?.unwrap_or_else(|| (fallback_id.to_string(), None));
 
     let clean_name = raw_name
         .map(|n| strip_parentheses(&n))
@@ -189,15 +189,17 @@ fn parse_schema_file(path: &Path, fallback_id: &str, is_user: bool) -> Option<Sc
     })
 }
 
-fn parse_schema_header(raw: &str) -> Option<(String, Option<String>)> {
+fn read_schema_header_streaming(path: &Path) -> Option<Option<(String, Option<String>)>> {
+    let file = File::open(path).ok()?;
+    let reader = BufReader::new(file);
     let mut block = String::new();
     let mut in_schema = false;
 
-    for line in raw.lines() {
+    for line in reader.lines().map_while(Result::ok) {
         if !in_schema {
             if line.trim_end() == "schema:" {
                 in_schema = true;
-                block.push_str(line);
+                block.push_str(&line);
                 block.push('\n');
             }
         } else {
@@ -209,27 +211,36 @@ fn parse_schema_header(raw: &str) -> Option<(String, Option<String>)> {
             {
                 break;
             }
-            block.push_str(line);
+            block.push_str(&line);
             block.push('\n');
         }
     }
 
     if !in_schema {
-        return None;
+        return Some(None);
     }
 
-    let doc: Value = serde_yaml_ng::from_str(&block).ok()?;
-    let map = doc.get("schema")?.as_mapping()?;
-    let id = map
-        .get(Value::String("schema_id".into()))
-        .and_then(Value::as_str)?
-        .trim()
-        .to_string();
+    let doc: Value = match serde_yaml_ng::from_str(&block) {
+        Ok(d) => d,
+        Err(_) => return Some(None),
+    };
+    let Some(map) = doc.get("schema").and_then(Value::as_mapping) else {
+        return Some(None);
+    };
+    let Some(id) = map
+        .get("schema_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    else {
+        return Some(None);
+    };
     let name = map
-        .get(Value::String("name".into()))
+        .get("name")
         .and_then(Value::as_str)
         .map(|s| s.trim().to_string());
-    Some((id, name))
+    Some(Some((id, name)))
 }
 
 #[cfg(test)]
@@ -261,7 +272,7 @@ mod tests {
             "bopomofo".to_string(),
             "stroke".to_string(),
         ];
-        let scanned = scan_schemas(&user_dir, &[shared_dir.clone()], &preferred);
+        let scanned = scan_schemas(&user_dir, std::slice::from_ref(&shared_dir), &preferred);
         let ids: Vec<&str> = scanned.iter().map(|s| s.schema_id.as_str()).collect();
         assert_eq!(ids, vec!["stroke", "double_pinyin_flypy"]);
         assert!(!schema_file_exists(&user_dir, &[shared_dir], "luna_pinyin"));

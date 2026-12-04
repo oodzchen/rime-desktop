@@ -1,12 +1,13 @@
 use crate::core::packages::manifest::normalize_rel_path;
 use crate::core::packages::registry::PackageSource;
-use crate::platform::NetworkSettings;
+use crate::core::types::NetworkSettings;
 use serde_json::Value as JsonValue;
+use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use ureq::{Agent, Proxy};
 
@@ -152,9 +153,7 @@ impl ArchiveFetcher {
                     .fetch_branch_commit_version(api_base, repo, &resolved_branch)
                     .unwrap_or_else(|| resolved_branch.clone());
 
-                let zip_url = format!(
-                    "{web_base}/{repo}/archive/refs/heads/{resolved_branch}.zip"
-                );
+                let zip_url = format!("{web_base}/{repo}/archive/refs/heads/{resolved_branch}.zip");
                 // If branch wasn't explicit and main fails when API was unreachable, fallback happens at download time if needed.
                 Ok(RemoteVersionInfo {
                     version,
@@ -168,25 +167,23 @@ impl ArchiveFetcher {
                 asset_pattern,
                 ..
             } => {
-                if let Ok(info) = self.fetch_release_asset(
-                    api_base,
-                    repo,
-                    release_tag.as_deref(),
-                    asset_pattern,
-                ) {
+                if let Ok(info) =
+                    self.fetch_release_asset(api_base, repo, release_tag.as_deref(), asset_pattern)
+                {
                     return Ok(info);
                 }
 
-                if let Some(tag) = release_tag {
-                    if !asset_pattern.contains('*') && !asset_pattern.contains('?') {
-                        return Ok(RemoteVersionInfo {
-                            version: tag.clone(),
-                            download_url: format!(
-                                "{web_base}/{repo}/releases/download/{tag}/{asset_pattern}"
-                            ),
-                            is_zip: asset_pattern.to_lowercase().ends_with(".zip"),
-                        });
-                    }
+                if let Some(tag) = release_tag
+                    && !asset_pattern.contains('*')
+                    && !asset_pattern.contains('?')
+                {
+                    return Ok(RemoteVersionInfo {
+                        version: tag.clone(),
+                        download_url: format!(
+                            "{web_base}/{repo}/releases/download/{tag}/{asset_pattern}"
+                        ),
+                        is_zip: asset_pattern.to_lowercase().ends_with(".zip"),
+                    });
                 }
 
                 Err(format!(
@@ -207,8 +204,7 @@ impl ArchiveFetcher {
             .body_mut()
             .read_to_string()
             .map_err(|e| format!("读取响应失败：{e}"))?;
-        serde_json::from_str::<JsonValue>(&text)
-            .map_err(|e| format!("解析 JSON 响应失败：{e}"))
+        serde_json::from_str::<JsonValue>(&text).map_err(|e| format!("解析 JSON 响应失败：{e}"))
     }
 
     fn fetch_default_branch(&self, api_base: &str, repo: &str) -> Option<String> {
@@ -257,9 +253,8 @@ impl ArchiveFetcher {
             match self.fetch_json(&format!("{api_base}/repos/{repo}/releases/latest")) {
                 Ok(rel) if find_matching_asset(&rel, &pat).is_some() => rel,
                 _ => {
-                    let list = self.fetch_json(&format!(
-                        "{api_base}/repos/{repo}/releases?per_page=10"
-                    ))?;
+                    let list =
+                        self.fetch_json(&format!("{api_base}/repos/{repo}/releases?per_page=10"))?;
                     let arr = list
                         .as_array()
                         .ok_or_else(|| "GitHub Releases 返回格式异常".to_string())?;
@@ -367,13 +362,17 @@ impl ArchiveFetcher {
 
         let total = archive.len();
         let common_prefix = if strip_top_level {
-            detect_common_top_prefix(&mut archive)
+            detect_common_top_prefix(&archive)
         } else {
             None
         };
 
         fs::create_dir_all(staging_dir)
             .map_err(|e| PackageError::Message(format!("创建解压目录失败：{e}")))?;
+
+        let mut created_dirs: HashSet<PathBuf> = HashSet::new();
+        created_dirs.insert(staging_dir.to_path_buf());
+        let mut copy_buf = vec![0u8; 64 * 1024];
 
         for idx in 0..total {
             if cancel.is_cancelled() {
@@ -406,18 +405,31 @@ impl ArchiveFetcher {
             };
             let dest = staging_dir.join(&safe_rel);
             if entry.is_dir() {
-                fs::create_dir_all(&dest)
-                    .map_err(|e| PackageError::Message(format!("创建目录失败：{e}")))?;
+                if created_dirs.insert(dest.clone()) {
+                    fs::create_dir_all(&dest)
+                        .map_err(|e| PackageError::Message(format!("创建目录失败：{e}")))?;
+                }
                 continue;
             }
             if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| PackageError::Message(format!("创建父目录失败：{e}")))?;
+                let parent_buf = parent.to_path_buf();
+                if created_dirs.insert(parent_buf) {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| PackageError::Message(format!("创建父目录失败：{e}")))?;
+                }
             }
             let mut out = File::create(&dest)
                 .map_err(|e| PackageError::Message(format!("创建解压文件失败：{e}")))?;
-            io::copy(&mut entry, &mut out)
-                .map_err(|e| PackageError::Message(format!("解压文件失败：{e}")))?;
+            loop {
+                let n = entry
+                    .read(&mut copy_buf)
+                    .map_err(|e| PackageError::Message(format!("解压文件失败：{e}")))?;
+                if n == 0 {
+                    break;
+                }
+                out.write_all(&copy_buf[..n])
+                    .map_err(|e| PackageError::Message(format!("写入解压文件失败：{e}")))?;
+            }
 
             if idx % 20 == 0 || idx + 1 == total {
                 on_progress(idx + 1, total);
@@ -449,26 +461,24 @@ fn find_matching_asset(
     None
 }
 
-fn detect_common_top_prefix(archive: &mut zip::ZipArchive<File>) -> Option<String> {
+fn detect_common_top_prefix(archive: &zip::ZipArchive<File>) -> Option<String> {
     let mut prefix: Option<String> = None;
-    for idx in 0..archive.len() {
-        let Ok(entry) = archive.by_index(idx) else {
+    for raw_name in archive.file_names() {
+        let rel = raw_name.replace('\\', "/");
+        let trimmed = rel.trim_start_matches('/');
+        if trimmed.is_empty() || trimmed.starts_with("../") || trimmed == ".." {
             continue;
-        };
-        let Some(enclosed) = entry.enclosed_name() else {
-            continue;
-        };
-        let rel = enclosed.to_string_lossy().replace('\\', "/");
-        let Some(first) = rel.split('/').next().map(str::trim) else {
+        }
+        let Some(first) = trimmed.split('/').next().map(str::trim) else {
             continue;
         };
         if first.is_empty() {
             continue;
         }
-        let candidate = format!("{first}/");
-        if !rel.contains('/') && !entry.is_dir() {
+        if !trimmed.contains('/') {
             return None;
         }
+        let candidate = format!("{first}/");
         match &prefix {
             None => prefix = Some(candidate),
             Some(existing) if existing != &candidate => return None,
@@ -486,15 +496,24 @@ mod tests {
     #[test]
     fn applies_mirror_only_to_github_web_and_raw() {
         assert_eq!(
-            ArchiveFetcher::apply_mirror("https://github.com/iDvel/rime-ice/archive/refs/heads/main.zip", "https://ghfast.top"),
+            ArchiveFetcher::apply_mirror(
+                "https://github.com/iDvel/rime-ice/archive/refs/heads/main.zip",
+                "https://ghfast.top"
+            ),
             "https://ghfast.top/https://github.com/iDvel/rime-ice/archive/refs/heads/main.zip"
         );
         assert_eq!(
-            ArchiveFetcher::apply_mirror("https://raw.githubusercontent.com/a/b/main/x", "https://gh-proxy.com/"),
+            ArchiveFetcher::apply_mirror(
+                "https://raw.githubusercontent.com/a/b/main/x",
+                "https://gh-proxy.com/"
+            ),
             "https://gh-proxy.com/https://raw.githubusercontent.com/a/b/main/x"
         );
         assert_eq!(
-            ArchiveFetcher::apply_mirror("https://api.github.com/repos/iDvel/rime-ice", "https://ghfast.top"),
+            ArchiveFetcher::apply_mirror(
+                "https://api.github.com/repos/iDvel/rime-ice",
+                "https://ghfast.top"
+            ),
             "https://api.github.com/repos/iDvel/rime-ice"
         );
         assert_eq!(
@@ -516,7 +535,8 @@ mod tests {
             let f = File::create(&zip_path).unwrap();
             let mut zw = zip::ZipWriter::new(f);
             let opts = SimpleFileOptions::default();
-            zw.start_file("repo-main/rime_ice.schema.yaml", opts).unwrap();
+            zw.start_file("repo-main/rime_ice.schema.yaml", opts)
+                .unwrap();
             zw.write_all(b"schema:\n  schema_id: rime_ice\n").unwrap();
             zw.start_file("../escaped.txt", opts).unwrap();
             zw.write_all(b"evil").unwrap();
