@@ -6,6 +6,15 @@
 
 ## [Unreleased]
 
+## [v0.6.7] - 2026-12-04
+
+### 新增
+- 方案库列表新增每个方案对应的原始 GitHub 仓库链接展示，支持直接点击在默认浏览器中查看方案主页。
+
+### 修复与优化
+- 重构跨平台外部链接打开机制：Linux 优先对接 XDG Desktop Portal (`org.freedesktop.portal.OpenURI`)，全平台接入 `webbrowser`（macOS `NSWorkspace` / Windows `AssocQueryStringW`）并配备带退出状态校验与子进程回收的多级回退链，改为后台线程异步触发，修复点击「关于」源码仓库链接无反应的问题。
+- 完成四层架构模块化重构（拆分 `src/app/`、`src/core/`、`src/platform/` 与 `ui/` 视图组件），优化局部 ViewModel 刷新、YAML 解析缓存与高级配置防抖过滤性能。
+
 ## [v0.6.6] - 2026-11-30
 
 ### 修复
