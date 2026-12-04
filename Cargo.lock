@@ -3866,6 +3866,7 @@ dependencies = [
  "slint",
  "slint-build",
  "ureq",
+ "webbrowser",
  "winresource",
  "zip",
 ]

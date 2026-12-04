@@ -26,6 +26,11 @@ impl PackageSource {
         }
     }
 
+    /// Returns the canonical upstream GitHub repository URL (without any mirror prefix).
+    pub fn repo_url(&self) -> String {
+        format!("https://github.com/{}", self.repo())
+    }
+
     pub fn recipe_label(&self) -> String {
         match self {
             PackageSource::GitHubRecipe { recipe_path, .. } => {
@@ -540,6 +545,29 @@ mod tests {
         };
         let spec = src.to_source_spec();
         assert_eq!(source_from_spec(&spec).unwrap(), src);
+    }
+
+    #[test]
+    fn repo_url_returns_canonical_github_url_for_catalog_and_custom_sources() {
+        for entry in builtin_catalog() {
+            let url = entry.source.repo_url();
+            assert!(url.starts_with("https://github.com/"));
+            assert_eq!(url, format!("https://github.com/{}", entry.source.repo()));
+        }
+
+        let recipe = parse_custom_spec("iDvel/rime-ice@main:others/recipes/cn_dicts").unwrap();
+        assert_eq!(
+            recipe.source.repo_url(),
+            "https://github.com/iDvel/rime-ice"
+        );
+
+        let release = PackageSource::GitHubReleaseAsset {
+            repo: "amzxyz/RIME-LMDG".into(),
+            release_tag: Some("LTS".into()),
+            asset_pattern: "wanxiang-lts-zh-hans.gram".into(),
+            install_path: "wanxiang-lts-zh-hans.gram".into(),
+        };
+        assert_eq!(release.repo_url(), "https://github.com/amzxyz/RIME-LMDG");
     }
 
     #[test]

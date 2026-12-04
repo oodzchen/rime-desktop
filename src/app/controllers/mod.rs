@@ -6,8 +6,7 @@ pub mod setup;
 
 use crate::app::state::AppState;
 use crate::app::viewmodel::sync_advanced_meta_ui;
-use crate::app::worker::PackageWorkerEvent;
-use crate::platform::open_url_in_browser;
+use crate::app::worker::{PackageWorkerEvent, spawn_open_url};
 use crate::{AppTab, MainWindow};
 use slint::ComponentHandle;
 use std::cell::RefCell;
@@ -41,8 +40,6 @@ pub fn bind_all(
     }
 
     ui.on_open_source_repo_clicked(move || {
-        if let Err(err) = open_url_in_browser("https://github.com/oodzchen/rime-desktop") {
-            eprintln!("{err}");
-        }
+        spawn_open_url("https://github.com/oodzchen/rime-desktop".to_string());
     });
 }

@@ -298,6 +298,7 @@ pub fn sync_packages_ui(ui: &MainWindow, st: &AppState) {
             id: entry.id.clone().into(),
             name: entry.name.clone().into(),
             repo: entry.source.repo().into(),
+            repo_url: entry.source.repo_url().into(),
             category: entry.category.clone().into(),
             description: entry.description.clone().into(),
             installed,
@@ -318,13 +319,15 @@ pub fn sync_packages_ui(ui: &MainWindow, st: &AppState) {
         } else {
             format!("已安装 {} ({} 文件)", pkg.version, pkg.files.len())
         };
-        let repo_label = source_from_spec(&pkg.source_spec)
-            .map(|s| s.repo().to_string())
-            .unwrap_or_else(|_| pkg.id.clone());
+        let (repo_label, repo_url) = match source_from_spec(&pkg.source_spec) {
+            Ok(src) => (src.repo().to_string(), src.repo_url()),
+            Err(_) => (pkg.id.clone(), String::new()),
+        };
         rows.push(PackageItemRow {
             id: pkg.id.clone().into(),
             name: pkg.name.clone().into(),
             repo: repo_label.into(),
+            repo_url: repo_url.into(),
             category: "自定义配方".into(),
             description: format!("来源标识：{}", pkg.source_spec).into(),
             installed: true,

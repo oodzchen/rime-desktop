@@ -31,6 +31,7 @@ export struct PackageItemRow {
     id: string,
     name: string,
     repo: string,
+    repo_url: string,
     category: string,
     description: string,
     installed: bool,
@@ -201,6 +202,7 @@ export global PackagesState {
     callback install-package(string);
     callback update-package(string);
     callback uninstall-package(string);
+    callback open-package-repo(string);
     callback check-package-updates();
     callback cancel-package-task();
     callback open-network-dialog();

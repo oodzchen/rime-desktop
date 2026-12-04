@@ -1,5 +1,5 @@
 import { Button, ComboBox, LineEdit, ListView, Palette, VerticalBox } from "std-widgets.slint";
-import { ModalDialog } from "../components/common.slint";
+import { LinkText, ModalDialog } from "../components/common.slint";
 import { PackagesState, Theme } from "../types.slint";
 
 export component PackagesView inherits VerticalBox {
@@ -130,7 +130,7 @@ export component PackagesView inherits VerticalBox {
         vertical-stretch: 1;
 
         for pkg[idx] in PackagesState.package-items : Rectangle {
-            height: 68px;
+            height: 84px;
             background: transparent;
 
             HorizontalLayout {
@@ -195,9 +195,26 @@ export component PackagesView inherits VerticalBox {
                     }
 
                     Text {
-                        text: pkg.repo + " · " + pkg.description;
+                        text: pkg.description;
                         font-size: 12px;
-                        opacity: 0.72;
+                        opacity: 0.78;
+                        overflow: elide;
+                    }
+
+                    if pkg.repo_url != "" : HorizontalLayout {
+                        alignment: start;
+
+                        LinkText {
+                            text: pkg.repo_url;
+                            font-size: 12px;
+                            clicked => { PackagesState.open-package-repo(pkg.repo_url); }
+                        }
+                    }
+
+                    if pkg.repo_url == "" : Text {
+                        text: pkg.repo;
+                        font-size: 12px;
+                        opacity: 0.62;
                         overflow: elide;
                     }
                 }

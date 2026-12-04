@@ -1,4 +1,5 @@
 import { VerticalBox } from "std-widgets.slint";
+import { LinkText } from "../components/common.slint";
 import { Theme } from "../types.slint";
 
 component InfoRow inherits HorizontalLayout {
@@ -88,29 +89,15 @@ export component AboutView inherits VerticalLayout {
 
                     VerticalLayout {
                         alignment: center;
+                        horizontal-stretch: 1;
 
-                        Rectangle {
-                            width: repo-link-text.preferred-width;
-                            height: repo-link-text.preferred-height + 2px;
+                        HorizontalLayout {
+                            alignment: start;
 
-                            repo-link-touch := TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => { root.open-source-repo-clicked(); }
-                            }
-
-                            repo-link-text := Text {
-                                y: 0px;
+                            LinkText {
                                 text: "https://github.com/oodzchen/rime-desktop";
                                 font-size: 13px;
-                                color: Theme.link-color(repo-link-touch.has-hover);
-                            }
-
-                            Rectangle {
-                                y: repo-link-text.preferred-height;
-                                width: parent.width;
-                                height: 1px;
-                                background: repo-link-text.color;
-                                opacity: repo-link-touch.has-hover ? 1.0 : 0.65;
+                                clicked => { root.open-source-repo-clicked(); }
                             }
                         }
                     }

@@ -3,7 +3,8 @@ use crate::app::viewmodel::{
     mirror_preset_index_for, sync_all_widgets, sync_packages_ui, unmanaged_detected_hint,
 };
 use crate::app::worker::{
-    PackageWorkerEvent, spawn_check_updates_task, spawn_install_task, spawn_uninstall_task,
+    PackageWorkerEvent, spawn_check_updates_task, spawn_install_task, spawn_open_url,
+    spawn_uninstall_task,
 };
 use crate::core::config::MIRROR_PRESET_SPECS;
 use crate::core::packages::fetcher::{CancelToken, PackageError};
@@ -70,6 +71,13 @@ pub fn bind(
             }
         });
     }
+
+    pkg_ui.on_open_package_repo(move |url| {
+        let trimmed = url.trim().to_string();
+        if !trimmed.is_empty() {
+            spawn_open_url(trimmed);
+        }
+    });
 
     {
         let ui_weak = ui.as_weak();

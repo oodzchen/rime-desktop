@@ -1,5 +1,6 @@
 mod app_settings;
 mod fcitx5;
+mod launcher;
 
 pub use crate::core::types::{FrontendKind, NetworkSettings, RimeProfile, SavedAppConfig};
 pub use crate::platform::app_settings::{load_saved_app_config, save_app_config};
@@ -8,6 +9,7 @@ pub use crate::platform::fcitx5::{
     DeploySnapshot, apply_schema_after_deploy, capture_deploy_snapshot, next_deploy_generation,
     run_post_deploy_sync,
 };
+pub use crate::platform::launcher::{open_file_in_default_editor, open_url_in_browser};
 
 use crate::platform::fcitx5::{fcitx5_get_current_schema, trigger_fcitx5_subconfig};
 use std::path::{Path, PathBuf};
@@ -408,45 +410,6 @@ fn trigger_command(program: &str, args: &[&str], label: &str) -> Result<String, 
         }
         Err(err) => Err(format!("执行 {program} 失败：{err}")),
     }
-}
-
-fn open_with_os_default(target: &std::ffi::OsStr, label: &str) -> Result<(), String> {
-    #[cfg(target_os = "linux")]
-    let mut cmd = {
-        let mut c = Command::new("xdg-open");
-        c.arg(target);
-        c
-    };
-
-    #[cfg(target_os = "macos")]
-    let mut cmd = {
-        let mut c = Command::new("open");
-        c.arg(target);
-        c
-    };
-
-    #[cfg(target_os = "windows")]
-    let mut cmd = {
-        use std::os::windows::process::CommandExt;
-        let mut c = Command::new("cmd");
-        c.args(["/C", "start", ""]).arg(target);
-        c.creation_flags(0x0800_0000);
-        c
-    };
-
-    cmd.spawn()
-        .map(|_| ())
-        .map_err(|err| format!("无法{label} {}: {err}", target.to_string_lossy()))
-}
-
-/// Open a configuration file in the OS default editor/viewer without blocking the UI.
-pub fn open_file_in_default_editor(path: &Path) -> Result<(), String> {
-    open_with_os_default(path.as_os_str(), "用系统默认编辑器打开")
-}
-
-/// Open a web URL in the OS default browser without blocking the UI.
-pub fn open_url_in_browser(url: &str) -> Result<(), String> {
-    open_with_os_default(std::ffi::OsStr::new(url), "在浏览器中打开")
 }
 
 #[cfg(test)]

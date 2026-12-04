@@ -278,3 +278,25 @@ pub fn spawn_deploy_task(r: PersistResult) {
         }
     });
 }
+
+pub fn spawn_open_url(url: String) {
+    std::thread::spawn(move || {
+        if let Err(err) = crate::platform::open_url_in_browser(&url) {
+            eprintln!("{err}");
+        }
+    });
+}
+
+pub fn spawn_open_url_task<F>(ui_weak: slint::Weak<MainWindow>, url: String, on_done: F)
+where
+    F: FnOnce(MainWindow, Result<(), String>) + Send + 'static,
+{
+    std::thread::spawn(move || {
+        let result = crate::platform::open_url_in_browser(&url);
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = ui_weak.upgrade() {
+                on_done(ui, result);
+            }
+        });
+    });
+}

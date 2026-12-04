@@ -1,8 +1,9 @@
 use crate::app::state::AppState;
 use crate::app::viewmodel::{sync_all_widgets, sync_detected_profiles_ui};
+use crate::app::worker::spawn_open_url_task;
 use crate::platform::{
-    FrontendKind, SavedAppConfig, detect_profiles, expand_user_path, open_url_in_browser,
-    resolve_profile_for_dir, save_app_config,
+    FrontendKind, SavedAppConfig, detect_profiles, expand_user_path, resolve_profile_for_dir,
+    save_app_config,
 };
 use crate::{MainWindow, SetupState};
 use slint::{ComponentHandle, SharedString};
@@ -17,12 +18,15 @@ pub fn bind(ui: &MainWindow, state: &Rc<RefCell<AppState>>) {
         let ui_weak = ui.as_weak();
         setup_ui.on_open_download_url(move |url| {
             let Some(ui) = ui_weak.upgrade() else { return };
-            let s_ui = ui.global::<SetupState>();
-            if let Err(err) = open_url_in_browser(url.as_str()) {
-                s_ui.set_setup_error(err.into());
-            } else {
-                s_ui.set_setup_error(SharedString::default());
-            }
+            ui.global::<SetupState>()
+                .set_setup_error(SharedString::default());
+            spawn_open_url_task(ui.as_weak(), url.to_string(), |ui, res| {
+                let s_ui = ui.global::<SetupState>();
+                match res {
+                    Ok(()) => s_ui.set_setup_error(SharedString::default()),
+                    Err(err) => s_ui.set_setup_error(err.into()),
+                }
+            });
         });
     }
 
