@@ -6,6 +6,13 @@
 
 ## [Unreleased]
 
+## [v0.6.8] - 2026-12-13
+
+### 修复
+- 修复在 Fcitx5-Rime（尤其是 Wayland 下 `CanRestart=false` 环境）首次切换输入方案并点击「保存并部署」时，部署完成后输入方案仍停留在旧方案的问题。
+- 部署完成检测改为仅以 `user.yaml` 的 `var/last_build_time` 推进（及同秒/首次部署时的维护退出状态）为判据，避免因首方案 `build/<schema>.schema.yaml` 率先生成而提前抢跑触发 `SetSchema`。
+- 在触发 Fcitx5-Rime 异步部署前预先对已加载目标方案执行一次 `SetSchema`，确保 `RimeState::snapshot()` 快照记录新方案而不回弹旧方案，并在部署完成后同步回写 `user.yaml` 的 `var/previously_selected_schema` 与开关选项。
+
 ## [v0.6.7] - 2026-12-04
 
 ### 新增
