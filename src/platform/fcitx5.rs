@@ -16,14 +16,20 @@ pub fn next_deploy_generation() -> u64 {
 #[derive(Debug, Clone, Default)]
 pub struct DeploySnapshot {
     pub last_build_time: Option<i64>,
-    pub build_schema_mtime: Option<std::time::SystemTime>,
+    pub user_yaml_mtime: Option<std::time::SystemTime>,
+    pub captured_unix_secs: i64,
 }
 
-/// Captures `user.yaml` `var/last_build_time` and `build/<schema>.schema.yaml` mtime before deploy.
-pub fn capture_deploy_snapshot(user_dir: &Path, schema_id: &str) -> DeploySnapshot {
+/// Captures `user.yaml` `var/last_build_time`, `user.yaml` mtime, and current unix timestamp before deploy.
+pub fn capture_deploy_snapshot(user_dir: &Path) -> DeploySnapshot {
+    let captured_unix_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
     DeploySnapshot {
         last_build_time: read_user_yaml_last_build_time(user_dir),
-        build_schema_mtime: read_build_schema_mtime(user_dir, schema_id),
+        user_yaml_mtime: read_user_yaml_mtime(user_dir),
+        captured_unix_secs,
     }
 }
 
@@ -40,18 +46,25 @@ fn read_user_yaml_last_build_time(user_dir: &Path) -> Option<i64> {
     doc.get("var")?.get("last_build_time")?.as_i64()
 }
 
-fn read_build_schema_mtime(user_dir: &Path, schema_id: &str) -> Option<std::time::SystemTime> {
-    if schema_id.is_empty() {
-        return None;
+fn is_build_time_advanced(
+    snapshot_build_time: Option<i64>,
+    current_build_time: Option<i64>,
+) -> bool {
+    current_build_time.is_some() && current_build_time != snapshot_build_time
+}
+
+/// Updates `fcitx5-rime`'s shared session schema before `deploy` so `RimeState::snapshot()`
+/// records the target schema instead of reverting active contexts back to the old schema.
+pub fn prepare_schema_before_deploy(profile: &RimeProfile, schema_id: &str) {
+    if profile.frontend != FrontendKind::Fcitx5 || schema_id.is_empty() {
+        return;
     }
-    fs::metadata(
-        user_dir
-            .join("build")
-            .join(format!("{schema_id}.schema.yaml")),
-    )
-    .ok()?
-    .modified()
-    .ok()
+    if fcitx5_get_current_schema().as_deref() == Some(schema_id) {
+        return;
+    }
+    if fcitx5_list_has_schema(schema_id) {
+        fcitx5_set_schema(schema_id);
+    }
 }
 
 fn busctl_call(object: &str, iface: &str, method: &str, extra_args: &[&str]) -> Option<Output> {
@@ -109,11 +122,17 @@ pub fn run_post_deploy_sync(
         return;
     }
     let user_dir = &profile.user_dir;
-    let mut last_user_yaml_mtime = read_user_yaml_mtime(user_dir);
+    let mut last_user_yaml_mtime = snapshot
+        .user_yaml_mtime
+        .or_else(|| read_user_yaml_mtime(user_dir));
+    let allow_maintenance_exit_fallback = snapshot.last_build_time.is_none()
+        || snapshot
+            .last_build_time
+            .is_some_and(|prev| prev >= snapshot.captured_unix_secs);
 
-    // Phase 1: Wait until librime finishes building (up to 30s).
+    // Phase 1: Wait until librime finishes building all schemas (up to 60s).
     let mut build_completed = false;
-    for tick in 0..150 {
+    for tick in 0..300 {
         if DEPLOY_SYNC_GEN.load(Ordering::SeqCst) != expected_gen {
             return;
         }
@@ -126,21 +145,15 @@ pub fn run_post_deploy_sync(
         let time_advanced = if cur_user_mtime != last_user_yaml_mtime {
             last_user_yaml_mtime = cur_user_mtime;
             let cur_build_time = read_user_yaml_last_build_time(user_dir);
-            cur_build_time.is_some() && cur_build_time != snapshot.last_build_time
+            is_build_time_advanced(snapshot.last_build_time, cur_build_time)
         } else {
             false
         };
-        let cur_mtime = read_build_schema_mtime(user_dir, schema_id);
-        let mtime_advanced = cur_mtime.is_some() && cur_mtime != snapshot.build_schema_mtime;
-        if time_advanced || mtime_advanced {
+        if time_advanced {
             build_completed = true;
             break;
         }
-        if tick >= 15
-            && snapshot.last_build_time.is_none()
-            && snapshot.build_schema_mtime.is_none()
-            && fcitx5_list_has_schema(schema_id)
-        {
+        if tick >= 15 && allow_maintenance_exit_fallback && fcitx5_get_current_schema().is_some() {
             build_completed = true;
             break;
         }
@@ -313,5 +326,47 @@ pub(super) fn trigger_fcitx5_subconfig(action: &str, label: &str) -> Result<Stri
             Err(format!("调用 Fcitx5 D-Bus 失败：{}", stderr.trim()))
         }
         Err(err) => Err(format!("无法执行 busctl/gdbus：{err}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_time_advance_detects_new_or_changed_timestamps_only() {
+        assert!(!is_build_time_advanced(None, None));
+        assert!(is_build_time_advanced(None, Some(100)));
+        assert!(!is_build_time_advanced(Some(100), Some(100)));
+        assert!(is_build_time_advanced(Some(100), Some(101)));
+        assert!(!is_build_time_advanced(Some(100), None));
+    }
+
+    #[test]
+    fn capture_deploy_snapshot_reads_user_yaml_and_ignores_build_schema_files() {
+        let tmp = std::env::temp_dir().join("rime_desktop_deploy_snapshot_test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("build")).unwrap();
+        fs::write(
+            tmp.join("user.yaml"),
+            "var:\n  last_build_time: 1797140509\n  previously_selected_schema: rime_ice\n",
+        )
+        .unwrap();
+
+        let snap1 = capture_deploy_snapshot(&tmp);
+        assert_eq!(snap1.last_build_time, Some(1797140509));
+        assert!(snap1.user_yaml_mtime.is_some());
+        assert!(snap1.captured_unix_secs > 0);
+
+        fs::write(
+            tmp.join("build/double_pinyin_flypy.schema.yaml"),
+            "schema: test\n",
+        )
+        .unwrap();
+        let snap2 = capture_deploy_snapshot(&tmp);
+        assert_eq!(snap2.last_build_time, snap1.last_build_time);
+        assert_eq!(snap2.user_yaml_mtime, snap1.user_yaml_mtime);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

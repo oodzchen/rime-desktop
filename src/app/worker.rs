@@ -4,9 +4,10 @@ use crate::core::packages::PackageManager;
 use crate::core::packages::fetcher::{CancelToken, PackageError, ProgressPhase};
 use crate::core::packages::registry::CatalogEntry;
 use crate::core::packages::transaction::{InstallOutcome, UninstallOutcome};
-use crate::core::patch::save_user_yaml_options;
+use crate::core::patch::update_user_yaml;
 use crate::platform::{
-    capture_deploy_snapshot, deploy_profile, next_deploy_generation, run_post_deploy_sync,
+    capture_deploy_snapshot, deploy_profile, next_deploy_generation, prepare_schema_before_deploy,
+    run_post_deploy_sync,
 };
 use crate::{MainWindow, PackagesState};
 use slint::ComponentHandle;
@@ -250,15 +251,15 @@ pub fn spawn_check_updates_task(
 pub fn spawn_deploy_task(r: PersistResult) {
     let deploy_gen = next_deploy_generation();
     std::thread::spawn(move || {
-        let deploy_snapshot = r
-            .reapply_schema
-            .as_deref()
-            .map(|s| capture_deploy_snapshot(&r.profile.user_dir, s))
-            .unwrap_or_default();
+        if let Some(schema_id) = r.reapply_schema.as_deref() {
+            prepare_schema_before_deploy(&r.profile, schema_id);
+        }
+        let deploy_snapshot = capture_deploy_snapshot(&r.profile.user_dir);
         if let Err(e) = deploy_profile(&r.profile) {
             eprintln!("{e}");
         } else if let Some(schema_id) = r.reapply_schema {
             let user_dir_for_reset = r.profile.user_dir.clone();
+            let schema_for_reset = schema_id.clone();
             let updates = r.user_yaml_updates;
             run_post_deploy_sync(
                 &r.profile,
@@ -268,8 +269,8 @@ pub fn spawn_deploy_task(r: PersistResult) {
                 r.reset_runtime_switches,
                 deploy_gen,
                 Box::new(move || {
-                    if !updates.is_empty()
-                        && let Err(e) = save_user_yaml_options(&user_dir_for_reset, &updates)
+                    if let Err(e) =
+                        update_user_yaml(&user_dir_for_reset, Some(&schema_for_reset), &updates)
                     {
                         eprintln!("{e}");
                     }

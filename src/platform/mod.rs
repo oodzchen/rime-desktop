@@ -7,7 +7,7 @@ pub use crate::platform::app_settings::{load_saved_app_config, save_app_config};
 #[allow(unused_imports)]
 pub use crate::platform::fcitx5::{
     DeploySnapshot, apply_schema_after_deploy, capture_deploy_snapshot, next_deploy_generation,
-    run_post_deploy_sync,
+    prepare_schema_before_deploy, run_post_deploy_sync,
 };
 pub use crate::platform::launcher::{open_file_in_default_editor, open_url_in_browser};
 

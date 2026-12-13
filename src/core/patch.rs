@@ -408,6 +408,7 @@ pub fn save_previously_selected_schema(user_dir: &Path, schema_id: &str) -> Resu
 }
 
 /// Updates `var/option/<name>` entries inside `user.yaml` while preserving all existing fields.
+#[cfg(test)]
 pub fn save_user_yaml_options(user_dir: &Path, updates: &[(String, bool)]) -> Result<(), String> {
     update_user_yaml(user_dir, None, updates)
 }
