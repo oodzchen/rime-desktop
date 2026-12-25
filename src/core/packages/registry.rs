@@ -209,6 +209,29 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             interactive_inspect: false,
         },
         CatalogEntry {
+            id: "rimeinn/rime-moran".to_string(),
+            name: "魔然（自然码音形）".to_string(),
+            category: "综合方案".to_string(),
+            description:
+                "自然码双拼 + 辅助码音形方案，支持交互选择模式与简繁变体（完整包约 130 MB）"
+                    .to_string(),
+            source: PackageSource::GitHubRecipe {
+                repo: "rimeinn/rime-moran".to_string(),
+                branch: Some("main".to_string()),
+                recipe_path: None,
+                args: Vec::new(),
+            },
+            detect_markers: &[
+                &["moran.schema.yaml"],
+                &["moran_fixed.schema.yaml"],
+                &["moran_sentence.schema.yaml"],
+                &["moran_aux.schema.yaml"],
+            ],
+            dependencies: &[],
+            is_base_distribution: false,
+            interactive_inspect: true,
+        },
+        CatalogEntry {
             id: "rime-ice-grammar".to_string(),
             name: "万象语法模型".to_string(),
             category: "语法模型".to_string(),
@@ -1036,6 +1059,33 @@ mod tests {
         );
         assert!(!detected.contains_key("Mintimate/oh-my-rime"));
         assert!(!detected.contains_key("rime/rime-wubi"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn builtin_catalog_includes_interactive_rime_moran_and_detects_variants() {
+        let catalog = builtin_catalog();
+        let moran = catalog
+            .iter()
+            .find(|e| e.id == "rimeinn/rime-moran")
+            .expect("rime-moran should be in builtin catalog");
+        assert!(moran.interactive_inspect);
+
+        let tmp = std::env::temp_dir().join("rime_desktop_moran_detect_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(
+            tmp.join("moran_fixed.schema.yaml"),
+            "schema:\n  schema_id: moran_fixed\n",
+        )
+        .unwrap();
+
+        let detected = detect_local_packages(&tmp, &[], &catalog);
+        assert_eq!(
+            detected.get("rimeinn/rime-moran"),
+            Some(&DetectedPackageScope::UserDir)
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
