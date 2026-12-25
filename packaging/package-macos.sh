@@ -105,7 +105,16 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-codesign --force --deep --sign - "$APP_DIR"
+if [ -n "${APPLE_SIGN_IDENTITY:-}" ]; then
+    codesign --force --deep --options runtime --timestamp --sign "$APPLE_SIGN_IDENTITY" "$APP_DIR"
+else
+    codesign --force --deep --sign - "$APP_DIR"
+fi
+
+ZIP_PATH="$OUT_DIR/rime-desktop-v${VERSION}-macos-${ARCH}.zip"
+rm -f "$ZIP_PATH"
+ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "$ZIP_PATH"
+
 ln -s /Applications "$DMG_ROOT/Applications"
 
 DMG_PATH="$OUT_DIR/rime-desktop-v${VERSION}-macos-${ARCH}.dmg"
@@ -116,4 +125,13 @@ hdiutil create \
     -format UDZO \
     "$DMG_PATH"
 
-ls -lh "$DMG_PATH"
+if [ -n "${APPLE_SIGN_IDENTITY:-}" ] && [ -n "${APPLE_NOTARY_PROFILE:-}" ]; then
+    xcrun notarytool submit "$DMG_PATH" --keychain-profile "$APPLE_NOTARY_PROFILE" --wait
+    xcrun stapler staple "$DMG_PATH"
+    if xcrun stapler staple "$APP_DIR"; then
+        rm -f "$ZIP_PATH"
+        ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "$ZIP_PATH"
+    fi
+fi
+
+ls -lh "$ZIP_PATH" "$DMG_PATH"

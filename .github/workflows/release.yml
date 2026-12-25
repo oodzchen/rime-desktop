@@ -203,19 +203,74 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked --target "${{ matrix.target }}"
 
-      - name: Package .app and .dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-bin-${{ matrix.arch }}
+          path: target/${{ matrix.target }}/release/rime-desktop
+
+  package-macos:
+    name: macOS (universal)
+    needs: [build-macos]
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine version
+        id: meta
+        run: |
+          set -euo pipefail
+          if [ -n "${{ github.event.inputs.version }}" ]; then
+            ver="${{ github.event.inputs.version }}"
+          elif [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            ver="${GITHUB_REF#refs/tags/v}"
+          else
+            ver="$(awk -F '"' '/^version *=/{print $2; exit}' Cargo.toml)"
+          fi
+          ver="${ver#v}"
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-bin-x86_64
+          path: target/macos-bin-x86_64
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-bin-aarch64
+          path: target/macos-bin-aarch64
+
+      - name: Create universal binary
+        run: |
+          set -euo pipefail
+          mkdir -p target/universal
+          lipo -create \
+            -output target/universal/rime-desktop \
+            target/macos-bin-x86_64/rime-desktop \
+            target/macos-bin-aarch64/rime-desktop
+          chmod +x target/universal/rime-desktop
+          lipo -info target/universal/rime-desktop
+
+      - name: Package universal .app, .zip, and .dmg
         run: |
           chmod +x packaging/package-macos.sh
-          packaging/package-macos.sh "target/${{ matrix.target }}/release/rime-desktop" "${{ steps.meta.outputs.version }}" "${{ matrix.arch }}" dist
+          packaging/package-macos.sh target/universal/rime-desktop "${{ steps.meta.outputs.version }}" universal dist
 
-      - name: Smoke test app bundle & capture screenshot
+      - name: Smoke test universal bundles & capture screenshot
         continue-on-error: true
         run: |
           set -euo pipefail
           ver="${{ steps.meta.outputs.version }}"
-          dmg="dist/rime-desktop-v${ver}-macos-${{ matrix.arch }}.dmg"
+          dmg="dist/rime-desktop-v${ver}-macos-universal.dmg"
+          zip_pkg="dist/rime-desktop-v${ver}-macos-universal.zip"
+
+          unzip_dir="$(mktemp -d)"
           mount_dir="$(mktemp -d)"
-          trap 'hdiutil detach "$mount_dir" >/dev/null 2>&1 || true; rm -rf "$mount_dir"' EXIT
+          trap 'hdiutil detach "$mount_dir" >/dev/null 2>&1 || true; rm -rf "$mount_dir" "$unzip_dir"' EXIT
+
+          ditto -x -k "$zip_pkg" "$unzip_dir"
+          test -x "$unzip_dir/RimeDesktop.app/Contents/MacOS/rime-desktop"
+          echo "Verified portable ZIP extraction cleanly"
+
           hdiutil attach "$dmg" -mountpoint "$mount_dir" -nobrowse -readonly
           app_bin="$mount_dir/RimeDesktop.app/Contents/MacOS/rime-desktop"
           "$app_bin" --inspect || true
@@ -231,7 +286,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: macos-smoke-${{ matrix.arch }}
+          name: macos-smoke-universal
           if-no-files-found: ignore
           path: |
             /tmp/macos-smoke.png
@@ -239,12 +294,12 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: release-macos-${{ matrix.arch }}
-          path: dist/*.dmg
+          name: release-macos-universal
+          path: dist/*
 
   publish-release:
     name: Publish GitHub Release
-    needs: [build-linux, build-windows, build-macos]
+    needs: [build-linux, build-windows, package-macos]
     if: startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write

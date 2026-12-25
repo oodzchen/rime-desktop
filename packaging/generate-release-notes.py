@@ -182,10 +182,11 @@ def build_release_notes(tag: str, repo: str, changelog_path: Path) -> str:
   - 通用免安装压缩包：`rime-desktop-{tag}-linux-*.tar.gz`（内含 `install.sh`）
 - **Windows (`x86_64` / `aarch64`)**
   - 绿色便携版：`rime-desktop-{tag}-windows-*.zip`，解压运行 `rime-desktop.exe`
-- **macOS (`x86_64` Intel / `aarch64` Apple Silicon)**
-  - 磁盘镜像：`rime-desktop-{tag}-macos-*.dmg`，拖入「应用程序」即可
+- **macOS（Universal 通用版：Apple Silicon 与 Intel 通用）**
+  - 免安装便携版：`rime-desktop-{tag}-macos-universal.zip`（解压后直接双击 `RimeDesktop.app` 运行）
+  - 磁盘镜像：`rime-desktop-{tag}-macos-universal.dmg`（拖入「应用程序」文件夹即可）
   - 注：安装包暂未进行 Apple 官方公证，首次打开若提示无法验证开发者，请在终端执行：
-    `xattr -dr com.apple.quarantine "/Applications/RimeDesktop.app"`
+    `xattr -dr com.apple.quarantine "/Applications/RimeDesktop.app"`（便携版请替换为解压后的 `RimeDesktop.app` 路径）
 - **校验文件**：可下载 `SHA256SUMS.txt` 校验各安装包完整性。"""
 
     parts.append(download_guide)
