@@ -7,7 +7,9 @@ use crate::core::config::{
     FrontendStyleState, RimeConfigState, SchemaSwitchesState, load_effective_config_bundle,
     load_frontend_style, load_schema_settings,
 };
+use crate::core::packages::RecipeInspection;
 use crate::core::packages::fetcher::CancelToken;
+use crate::core::packages::local_import::LocalImportPreview;
 use crate::core::packages::manifest::{InstalledPackage, load_manifest};
 use crate::core::packages::registry::{
     CatalogEntry, DetectedPackageScope, builtin_catalog, detect_local_packages,
@@ -52,6 +54,10 @@ pub struct AppState {
     pub remote_versions: HashMap<String, String>,
     pub package_filter: i32,
     pub active_cancel_token: Option<CancelToken>,
+    pub custom_inspection: Option<RecipeInspection>,
+    pub local_import_preview: Option<LocalImportPreview>,
+    pub local_import_ignore_recipe: bool,
+    pub local_import_overwrite_user_data: bool,
     pub active_tab: AppTab,
     pub advanced_needs_reload: bool,
     pub advanced_preserve_filename: bool,
@@ -106,6 +112,10 @@ impl AppState {
             remote_versions: HashMap::new(),
             package_filter: 0,
             active_cancel_token: None,
+            custom_inspection: None,
+            local_import_preview: None,
+            local_import_ignore_recipe: false,
+            local_import_overwrite_user_data: false,
             active_tab: AppTab::General,
             advanced_needs_reload: false,
             advanced_preserve_filename: false,

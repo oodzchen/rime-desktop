@@ -190,6 +190,25 @@ impl ArchiveFetcher {
                     "无法从 GitHub Releases 解析 `{repo}` 的资产 `{asset_pattern}`"
                 ))
             }
+            PackageSource::CatalogRecipe { recipe_id, .. } => {
+                Err(format!("目录配方 `:{recipe_id}` 不对应单一 GitHub 仓库"))
+            }
+            PackageSource::LocalImport { path, .. } => {
+                Err(format!("本地导入 `{}` 不使用远端版本解析", path.display()))
+            }
+        }
+    }
+
+    pub fn fetch_text_optional(&self, url: &str) -> Result<Option<String>, String> {
+        let target_url = Self::apply_mirror(url, &self.mirror_prefix);
+        match self.api_agent.get(&target_url).call() {
+            Ok(mut resp) => resp
+                .body_mut()
+                .read_to_string()
+                .map(Some)
+                .map_err(|e| format!("读取响应 {target_url} 失败：{e}")),
+            Err(ureq::Error::StatusCode(404)) => Ok(None),
+            Err(e) => Err(format!("请求 {target_url} 失败：{e}")),
         }
     }
 
@@ -207,7 +226,7 @@ impl ArchiveFetcher {
         serde_json::from_str::<JsonValue>(&text).map_err(|e| format!("解析 JSON 响应失败：{e}"))
     }
 
-    fn fetch_default_branch(&self, api_base: &str, repo: &str) -> Option<String> {
+    pub fn fetch_default_branch(&self, api_base: &str, repo: &str) -> Option<String> {
         let json = self.fetch_json(&format!("{api_base}/repos/{repo}")).ok()?;
         json.get("default_branch")
             .and_then(JsonValue::as_str)
@@ -348,10 +367,72 @@ impl ArchiveFetcher {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn download_repo_archive_with_fallback(
+        &self,
+        web_base: &str,
+        repo: &str,
+        explicit_branch_or_tag: Option<&str>,
+        primary_url: &str,
+        dest: &Path,
+        cancel: &CancelToken,
+        on_progress: &mut dyn FnMut(u64, Option<u64>),
+    ) -> Result<(), PackageError> {
+        let web_base = web_base.trim_end_matches('/');
+        let mut candidates = vec![primary_url.to_string()];
+        if let Some(ref_name) = explicit_branch_or_tag {
+            let tag_url = format!("{web_base}/{repo}/archive/refs/tags/{ref_name}.zip");
+            let generic_url = format!("{web_base}/{repo}/archive/{ref_name}.zip");
+            if !candidates.contains(&tag_url) {
+                candidates.push(tag_url);
+            }
+            if !candidates.contains(&generic_url) {
+                candidates.push(generic_url);
+            }
+        } else {
+            let master_url = format!("{web_base}/{repo}/archive/refs/heads/master.zip");
+            if !candidates.contains(&master_url) {
+                candidates.push(master_url);
+            }
+        }
+
+        let mut last_err = None;
+        for url in candidates {
+            if cancel.is_cancelled() {
+                return Err(PackageError::Cancelled);
+            }
+            match self.download_file_streaming(&url, dest, cancel, on_progress) {
+                Ok(()) => return Ok(()),
+                Err(PackageError::Cancelled) => return Err(PackageError::Cancelled),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err
+            .unwrap_or_else(|| PackageError::Message(format!("下载仓库 `{repo}` 压缩包失败"))))
+    }
+
     pub fn extract_zip_to_staging(
         zip_path: &Path,
         staging_dir: &Path,
         strip_top_level: bool,
+        cancel: &CancelToken,
+        on_progress: &mut dyn FnMut(usize, usize),
+    ) -> Result<(), PackageError> {
+        Self::extract_zip_to_staging_smart(
+            zip_path,
+            staging_dir,
+            strip_top_level,
+            false,
+            cancel,
+            on_progress,
+        )
+    }
+
+    pub fn extract_zip_to_staging_smart(
+        zip_path: &Path,
+        staging_dir: &Path,
+        strip_top_level: bool,
+        preserve_rime_subdirs: bool,
         cancel: &CancelToken,
         on_progress: &mut dyn FnMut(usize, usize),
     ) -> Result<(), PackageError> {
@@ -362,7 +443,7 @@ impl ArchiveFetcher {
 
         let total = archive.len();
         let common_prefix = if strip_top_level {
-            detect_common_top_prefix(&archive)
+            detect_common_top_prefix(&archive, preserve_rime_subdirs)
         } else {
             None
         };
@@ -461,7 +542,17 @@ fn find_matching_asset(
     None
 }
 
-fn detect_common_top_prefix(archive: &zip::ZipArchive<File>) -> Option<String> {
+fn is_known_rime_subdir(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "cn_dicts" | "en_dicts" | "dicts" | "rime_dicts" | "opencc" | "lua" | "others" | "recipes"
+    )
+}
+
+fn detect_common_top_prefix(
+    archive: &zip::ZipArchive<File>,
+    preserve_rime_subdirs: bool,
+) -> Option<String> {
     let mut prefix: Option<String> = None;
     for raw_name in archive.file_names() {
         let rel = raw_name.replace('\\', "/");
@@ -476,6 +567,9 @@ fn detect_common_top_prefix(archive: &zip::ZipArchive<File>) -> Option<String> {
             continue;
         }
         if !trimmed.contains('/') {
+            return None;
+        }
+        if preserve_rime_subdirs && is_known_rime_subdir(first) {
             return None;
         }
         let candidate = format!("{first}/");
@@ -549,6 +643,38 @@ mod tests {
 
         assert!(staging.join("rime_ice.schema.yaml").is_file());
         assert!(!escape_target.exists());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn preserves_known_rime_top_subdir_when_extracting_local_zip() {
+        let tmp = std::env::temp_dir().join("rime_desktop_zip_preserve_subdir_test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let zip_path = tmp.join("dicts.zip");
+        let staging = tmp.join("staging");
+
+        {
+            let f = File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("cn_dicts/base.dict.yaml", opts).unwrap();
+            zw.write_all(b"name: base\n").unwrap();
+            zw.finish().unwrap();
+        }
+
+        let cancel = CancelToken::new();
+        ArchiveFetcher::extract_zip_to_staging_smart(
+            &zip_path,
+            &staging,
+            true,
+            true,
+            &cancel,
+            &mut |_, _| {},
+        )
+        .unwrap();
+
+        assert!(staging.join("cn_dicts/base.dict.yaml").is_file());
         let _ = fs::remove_dir_all(&tmp);
     }
 }

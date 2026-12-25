@@ -10,6 +10,7 @@ import {
     KeysState,
     PackageItemRow,
     PackagesState,
+    RecipeParamRow,
     SetupState,
     Theme,
     AdvancedFieldRow,
@@ -18,12 +19,12 @@ import { AboutView } from "views/about_view.slint";
 import { AdvancedView } from "views/advanced_view.slint";
 import { GeneralView } from "views/general_view.slint";
 import { KeysView } from "views/keys_view.slint";
-import { CustomRecipeDialog, NetworkDialog, PackagesView } from "views/packages_view.slint";
+import { CustomRecipeDialog, LocalImportDialog, NetworkDialog, PackagesView } from "views/packages_view.slint";
 import { SetupView } from "views/setup_view.slint";
 
 export {
     AdvancedFieldRow, AdvancedState, AppTab, ControlKind, DownloadLinkRow,
-    GeneralState, KeyBindingRow, KeysState, PackageItemRow, PackagesState, SetupState,
+    GeneralState, KeyBindingRow, KeysState, PackageItemRow, PackagesState, RecipeParamRow, SetupState,
 }
 
 export component MainWindow inherits Window {
@@ -238,4 +239,5 @@ export component MainWindow inherits Window {
 
     if PackagesState.show-network-dialog : NetworkDialog {}
     if PackagesState.show-custom-recipe-dialog : CustomRecipeDialog {}
+    if PackagesState.show-local-import-dialog : LocalImportDialog {}
 }

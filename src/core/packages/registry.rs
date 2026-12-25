@@ -1,3 +1,4 @@
+use crate::core::packages::catalog::PlumCatalog;
 use crate::core::packages::manifest::normalize_rel_path;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -16,6 +17,18 @@ pub enum PackageSource {
         asset_pattern: String,
         install_path: String,
     },
+    CatalogRecipe {
+        recipe_id: String,
+        args: Vec<(String, String)>,
+    },
+    LocalImport {
+        path: PathBuf,
+        is_zip: bool,
+        recipe_path: Option<String>,
+        args: Vec<(String, String)>,
+        ignore_recipe: bool,
+        overwrite_user_data: bool,
+    },
 }
 
 impl PackageSource {
@@ -23,12 +36,19 @@ impl PackageSource {
         match self {
             PackageSource::GitHubRecipe { repo, .. } => repo,
             PackageSource::GitHubReleaseAsset { repo, .. } => repo,
+            PackageSource::CatalogRecipe { recipe_id, .. } => recipe_id,
+            PackageSource::LocalImport { .. } => "本地导入",
         }
     }
 
-    /// Returns the canonical upstream GitHub repository URL (without any mirror prefix).
+    /// Returns the canonical upstream GitHub repository URL (empty for local imports).
     pub fn repo_url(&self) -> String {
-        format!("https://github.com/{}", self.repo())
+        match self {
+            PackageSource::GitHubRecipe { repo, .. } => format!("https://github.com/{repo}"),
+            PackageSource::GitHubReleaseAsset { repo, .. } => format!("https://github.com/{repo}"),
+            PackageSource::CatalogRecipe { .. } => "https://github.com/rime/plum".to_string(),
+            PackageSource::LocalImport { .. } => String::new(),
+        }
     }
 
     pub fn recipe_label(&self) -> String {
@@ -37,6 +57,18 @@ impl PackageSource {
                 recipe_path.clone().unwrap_or_else(|| "all".to_string())
             }
             PackageSource::GitHubReleaseAsset { asset_pattern, .. } => asset_pattern.clone(),
+            PackageSource::CatalogRecipe { recipe_id, .. } => recipe_id.clone(),
+            PackageSource::LocalImport {
+                recipe_path,
+                ignore_recipe,
+                ..
+            } => {
+                if *ignore_recipe {
+                    "plain".to_string()
+                } else {
+                    recipe_path.clone().unwrap_or_else(|| "local".to_string())
+                }
+            }
         }
     }
 
@@ -75,6 +107,19 @@ impl PackageSource {
                 let tag = release_tag.as_deref().unwrap_or("latest");
                 format!("release:{repo}:{tag}:{asset_pattern}:{install_path}")
             }
+            PackageSource::CatalogRecipe { recipe_id, args } => {
+                let mut out = format!("catalog:{recipe_id}");
+                if !args.is_empty() {
+                    out.push(':');
+                    let pairs: Vec<String> = args.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                    out.push_str(&pairs.join(","));
+                }
+                out
+            }
+            PackageSource::LocalImport { path, is_zip, .. } => {
+                let kind = if *is_zip { "zip" } else { "dir" };
+                format!("local:{kind}:{}", path.display())
+            }
         }
     }
 }
@@ -92,6 +137,9 @@ pub struct CatalogEntry {
     pub dependencies: &'static [&'static str],
     /// Large base distributions that overwrite `default.yaml` / shared scripts; hide one-click uninstall.
     pub is_base_distribution: bool,
+    /// When `true`, clicking "Install" opens the interactive inspection dialog to choose
+    /// sub-recipes and parameters (e.g. Plum 2.0 multi-recipe repositories like `rimeinn/rime-moran`).
+    pub interactive_inspect: bool,
 }
 
 pub fn builtin_catalog() -> Vec<CatalogEntry> {
@@ -110,6 +158,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             detect_markers: &[&["rime_ice.schema.yaml"]],
             dependencies: &[],
             is_base_distribution: true,
+            interactive_inspect: false,
         },
         CatalogEntry {
             id: "iDvel/rime-ice:others/recipes/cn_dicts".to_string(),
@@ -125,6 +174,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             detect_markers: &[&["cn_dicts/8105.dict.yaml"], &["cn_dicts/base.dict.yaml"]],
             dependencies: &[],
             is_base_distribution: false,
+            interactive_inspect: false,
         },
         CatalogEntry {
             id: "Mintimate/oh-my-rime".to_string(),
@@ -140,6 +190,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             detect_markers: &[&["rime_mint.schema.yaml"], &["rime_mint_flypy.schema.yaml"]],
             dependencies: &[],
             is_base_distribution: true,
+            interactive_inspect: false,
         },
         CatalogEntry {
             id: "amzxyz/rime_wanxiang".to_string(),
@@ -155,6 +206,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             detect_markers: &[&["wanxiang.schema.yaml"], &["wanxiang_pro.schema.yaml"]],
             dependencies: &[],
             is_base_distribution: true,
+            interactive_inspect: false,
         },
         CatalogEntry {
             id: "rime-ice-grammar".to_string(),
@@ -171,6 +223,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             detect_markers: &[&["wanxiang-lts-zh-hans.gram"]],
             dependencies: &[],
             is_base_distribution: false,
+            interactive_inspect: false,
         },
         CatalogEntry {
             id: "rime/rime-luna-pinyin".to_string(),
@@ -189,6 +242,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             ],
             dependencies: &[],
             is_base_distribution: false,
+            interactive_inspect: false,
         },
         CatalogEntry {
             id: "rime/rime-double-pinyin".to_string(),
@@ -208,6 +262,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             ],
             dependencies: &["rime/rime-luna-pinyin"],
             is_base_distribution: false,
+            interactive_inspect: false,
         },
         CatalogEntry {
             id: "rime/rime-wubi".to_string(),
@@ -223,6 +278,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             detect_markers: &[&["wubi86.schema.yaml"], &["wubi_pinyin.schema.yaml"]],
             dependencies: &["rime/rime-luna-pinyin"],
             is_base_distribution: false,
+            interactive_inspect: false,
         },
         CatalogEntry {
             id: "rime/rime-cangjie".to_string(),
@@ -238,6 +294,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             detect_markers: &[&["cangjie5.schema.yaml"]],
             dependencies: &["rime/rime-luna-pinyin"],
             is_base_distribution: false,
+            interactive_inspect: false,
         },
         CatalogEntry {
             id: "rime/rime-emoji".to_string(),
@@ -253,6 +310,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             detect_markers: &[&["emoji_suggestion.yaml"], &["opencc/emoji_category.txt"]],
             dependencies: &[],
             is_base_distribution: false,
+            interactive_inspect: false,
         },
     ]
 }
@@ -355,33 +413,213 @@ fn parse_args_segment(raw: &str) -> Result<Vec<(String, String)>, String> {
     Ok(args)
 }
 
-/// Parses a `plum`-compatible recipe specification into a `CatalogEntry`:
-/// - `https://github.com/owner/repo`
-/// - `owner/repo`
-/// - `owner/repo@branch`
-/// - `owner/repo:path/to/recipe`
-/// - `owner/repo@branch:path/to/recipe:k=v,k2=v2`
-/// - Official plum shorthand like `luna-pinyin`, `double-pinyin`, `wubi`, `rime-emoji`
+fn strip_cli_command_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    for prefix in ["rime install ", "bash rime-install ", "rime-install "] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            return rest.trim();
+        }
+    }
+    trimmed
+}
+
+fn split_plum_spec_and_space_args(raw: &str) -> Result<(String, Vec<(String, String)>), String> {
+    let stripped = strip_cli_command_prefix(raw);
+    let mut tokens = stripped.split_whitespace();
+    let Some(first) = tokens.next() else {
+        return Ok((String::new(), Vec::new()));
+    };
+    let mut space_args = Vec::new();
+    for tok in tokens {
+        if tok.starts_with('-') {
+            continue;
+        }
+        let Some((k, v)) = tok.split_once('=') else {
+            return Err(format!("无效的参数 `{tok}`，应为 key=value 格式"));
+        };
+        let k = k.trim();
+        let v = v.trim();
+        if k.is_empty() {
+            return Err(format!("无效的参数 `{tok}`"));
+        }
+        space_args.push((k.to_string(), v.to_string()));
+    }
+    Ok((first.to_string(), space_args))
+}
+
+fn merge_args(
+    colon_args: Vec<(String, String)>,
+    space_args: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    let mut out = colon_args;
+    for (k, v) in space_args {
+        if let Some(existing) = out.iter_mut().find(|(ek, _)| ek == &k) {
+            existing.1 = v;
+        } else {
+            out.push((k, v));
+        }
+    }
+    out
+}
+
+fn parse_github_url(url_rest: &str) -> Option<(String, Option<String>, Option<String>)> {
+    let clean = url_rest
+        .split('?')
+        .next()
+        .unwrap_or(url_rest)
+        .split('#')
+        .next()
+        .unwrap_or(url_rest)
+        .trim_end_matches('/');
+    let parts: Vec<&str> = clean.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let owner = parts[0];
+    let repo_raw = parts[1].strip_suffix(".git").unwrap_or(parts[1]);
+    let repo = format!("{owner}/{repo_raw}");
+
+    if parts.len() >= 4 && parts[2] == "tree" {
+        let branch = parts[3].trim();
+        let sub = if parts.len() > 4 {
+            Some(parts[4..].join("/"))
+        } else {
+            None
+        };
+        return Some((
+            repo,
+            if branch.is_empty() {
+                None
+            } else {
+                Some(branch.to_string())
+            },
+            sub,
+        ));
+    }
+    if parts.len() >= 5 && parts[2] == "blob" {
+        let branch = parts[3].trim();
+        let path = parts[4..].join("/");
+        return Some((
+            repo,
+            if branch.is_empty() {
+                None
+            } else {
+                Some(branch.to_string())
+            },
+            if path.is_empty() { None } else { Some(path) },
+        ));
+    }
+    if parts.len() == 2 {
+        return Some((repo, None, None));
+    }
+    None
+}
+
+/// Parses a `plum` v1/2.0-compatible recipe specification into a `CatalogEntry`:
+/// - `https://github.com/owner/repo` / `/tree/<branch>` / `/blob/<branch>/<path>`
+/// - `owner/repo[@branch][:path/to/recipe][:k=v,k2=v2]`
+/// - `owner/repo[@branch][:recipe] variant=hans` (Plum 2.0 space-separated args)
+/// - `rime install owner/repo@main:fixed variant=hans` (optional pasted CLI prefix)
+/// - Official plum catalog shorthands (`luna-pinyin`, `octagram-hans`, `:preset`, `octagram schema=luna_pinyin`)
 pub fn parse_custom_spec(raw: &str) -> Result<CatalogEntry, String> {
-    let mut input = raw.trim();
-    if input.is_empty() {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "请输入配方标识符（例如 owner/repo、https://github.com/rimeinn/rime-moran 或 :preset）"
+                .to_string(),
+        );
+    }
+
+    let (head_token, space_args) = split_plum_spec_and_space_args(trimmed)?;
+    if head_token.is_empty() {
         return Err(
             "请输入配方标识符（例如 owner/repo 或 iDvel/rime-ice:others/recipes/cn_dicts）"
                 .to_string(),
         );
     }
 
-    if let Some(rest) = input
+    // Handle GitHub URLs directly (including /tree/<branch> and /blob/<branch>/<path>).
+    if let Some(rest) = head_token
         .strip_prefix("https://github.com/")
-        .or_else(|| input.strip_prefix("http://github.com/"))
+        .or_else(|| head_token.strip_prefix("http://github.com/"))
     {
-        input = rest.trim_end_matches('/');
-        if let Some(stripped) = input.strip_suffix(".git") {
-            input = stripped;
+        if let Some((repo_raw, branch, recipe_opt)) = parse_github_url(rest) {
+            let repo = validate_repo_slug(&repo_raw)?;
+            let recipe_path = match recipe_opt {
+                Some(p) => Some(normalize_rel_path(&p)?),
+                None => None,
+            };
+            let source = PackageSource::GitHubRecipe {
+                repo: repo.clone(),
+                branch,
+                recipe_path: recipe_path.clone(),
+                args: space_args,
+            };
+            return Ok(build_custom_entry(trimmed, repo, recipe_path, source));
         }
+        let fallback = rest
+            .split('?')
+            .next()
+            .unwrap_or(rest)
+            .split('#')
+            .next()
+            .unwrap_or(rest)
+            .trim_end_matches('/');
+        let fallback = fallback.strip_suffix(".git").unwrap_or(fallback);
+        let repo = validate_repo_slug(fallback)?;
+        let source = PackageSource::GitHubRecipe {
+            repo: repo.clone(),
+            branch: None,
+            recipe_path: None,
+            args: space_args,
+        };
+        return Ok(build_custom_entry(trimmed, repo, None, source));
     }
 
-    let mut segs = input.splitn(3, ':');
+    // Handle leading-colon official catalog shorthand (e.g. `:preset`, `:octagram`).
+    let normalized_head = if let Some(after_colon) = head_token.strip_prefix(':') {
+        let mut parts = after_colon.splitn(2, ':');
+        let alias = parts.next().unwrap_or("").trim();
+        let rest_opt = parts.next().map(str::trim).filter(|s| !s.is_empty());
+        let official = PlumCatalog::builtin_official();
+        if let Some(def) = official.get(alias) {
+            let args = match rest_opt {
+                Some(r) => merge_args(parse_args_segment(r)?, space_args),
+                None => space_args,
+            };
+            if let Some(src_str) = &def.source {
+                return parse_catalog_target_source(trimmed, src_str, None, args);
+            }
+            let source = PackageSource::CatalogRecipe {
+                recipe_id: def.id.clone(),
+                args,
+            };
+            let name = def
+                .name
+                .clone()
+                .map(|n| format!("{n} (:{})", def.id))
+                .unwrap_or_else(|| format!(":{}", def.id));
+            return Ok(CatalogEntry {
+                id: format!("catalog:{}", def.id),
+                name,
+                category: "官方配方集".to_string(),
+                description: def
+                    .description
+                    .clone()
+                    .unwrap_or_else(|| format!("通过 plum 2.0 名录配方 `{}` 安装", trimmed)),
+                source,
+                detect_markers: &[],
+                dependencies: &[],
+                is_base_distribution: false,
+                interactive_inspect: false,
+            });
+        }
+        after_colon
+    } else {
+        head_token.as_str()
+    };
+
+    let mut segs = normalized_head.splitn(3, ':');
     let head = segs.next().unwrap_or("").trim();
     let recipe_seg = segs.next().map(str::trim);
     let args_seg = segs.next().map(str::trim);
@@ -397,37 +635,103 @@ pub fn parse_custom_spec(raw: &str) -> Result<CatalogEntry, String> {
         None => (head, None),
     };
 
-    let repo = if repo_part.contains('/') {
-        validate_repo_slug(repo_part)?
-    } else {
-        if !is_valid_slug_part(repo_part) {
-            return Err(format!("无效的官方配方名称 `{repo_part}`"));
-        }
-        let mapped = if repo_part.starts_with("rime-") {
-            format!("rime/{repo_part}")
-        } else {
-            format!("rime/rime-{repo_part}")
-        };
-        validate_repo_slug(&mapped)?
+    let colon_args = match args_seg {
+        Some(a) if !a.is_empty() => parse_args_segment(a)?,
+        _ => Vec::new(),
     };
+    let args = merge_args(colon_args, space_args);
 
     let recipe_path = match recipe_seg {
         Some("") | None => None,
         Some(p) => Some(normalize_rel_path(p)?),
     };
 
-    let args = match args_seg {
-        Some(a) if !a.is_empty() => parse_args_segment(a)?,
-        _ => Vec::new(),
-    };
+    if !repo_part.contains('/') {
+        if !is_valid_slug_part(repo_part) {
+            return Err(format!("无效的官方配方名称 `{repo_part}`"));
+        }
+        let official = PlumCatalog::builtin_official();
+        if branch.is_none()
+            && let Some(def) = official.get(repo_part)
+        {
+            if let Some(src_str) = &def.source {
+                return parse_catalog_target_source(trimmed, src_str, recipe_path, args);
+            }
+            let source = PackageSource::CatalogRecipe {
+                recipe_id: def.id.clone(),
+                args,
+            };
+            let name = def
+                .name
+                .clone()
+                .map(|n| format!("{n} (:{})", def.id))
+                .unwrap_or_else(|| format!(":{}", def.id));
+            return Ok(CatalogEntry {
+                id: format!("catalog:{}", def.id),
+                name,
+                category: "官方配方集".to_string(),
+                description: def
+                    .description
+                    .clone()
+                    .unwrap_or_else(|| format!("通过 plum 2.0 名录配方 `{}` 安装", trimmed)),
+                source,
+                detect_markers: &[],
+                dependencies: &[],
+                is_base_distribution: false,
+                interactive_inspect: false,
+            });
+        }
+        let mapped = if repo_part.starts_with("rime-") {
+            format!("rime/{repo_part}")
+        } else {
+            format!("rime/rime-{repo_part}")
+        };
+        let repo = validate_repo_slug(&mapped)?;
+        let source = PackageSource::GitHubRecipe {
+            repo: repo.clone(),
+            branch,
+            recipe_path: recipe_path.clone(),
+            args,
+        };
+        return Ok(build_custom_entry(trimmed, repo, recipe_path, source));
+    }
 
+    let repo = validate_repo_slug(repo_part)?;
     let source = PackageSource::GitHubRecipe {
         repo: repo.clone(),
         branch,
         recipe_path: recipe_path.clone(),
         args,
     };
+    Ok(build_custom_entry(trimmed, repo, recipe_path, source))
+}
 
+fn parse_catalog_target_source(
+    raw_display: &str,
+    src_str: &str,
+    recipe_path: Option<String>,
+    args: Vec<(String, String)>,
+) -> Result<CatalogEntry, String> {
+    let (repo_part, branch) = match src_str.split_once('@') {
+        Some((r, b)) => (r.trim(), Some(b.trim().to_string())),
+        None => (src_str.trim(), None),
+    };
+    let repo = validate_repo_slug(repo_part)?;
+    let source = PackageSource::GitHubRecipe {
+        repo: repo.clone(),
+        branch,
+        recipe_path: recipe_path.clone(),
+        args,
+    };
+    Ok(build_custom_entry(raw_display, repo, recipe_path, source))
+}
+
+fn build_custom_entry(
+    raw_display: &str,
+    repo: String,
+    recipe_path: Option<String>,
+    source: PackageSource,
+) -> CatalogEntry {
     let id = match &recipe_path {
         Some(rp) => format!("{repo}:{rp}"),
         None => repo.clone(),
@@ -439,22 +743,24 @@ pub fn parse_custom_spec(raw: &str) -> Result<CatalogEntry, String> {
                 .next()
                 .unwrap_or(rp)
                 .trim_end_matches(".recipe.yaml")
-                .trim_end_matches(".yaml");
+                .trim_end_matches(".yaml")
+                .trim_end_matches(".recipe.toml");
             format!("{repo} ({short})")
         }
-        None => repo.clone(),
+        None => repo,
     };
 
-    Ok(CatalogEntry {
+    CatalogEntry {
         id,
         name,
         category: "自定义配方".to_string(),
-        description: format!("通过 plum 配方标识 `{}` 安装", raw.trim()),
+        description: format!("通过 plum 配方标识 `{}` 安装", raw_display.trim()),
         source,
         detect_markers: &[],
         dependencies: &[],
         is_base_distribution: false,
-    })
+        interactive_inspect: false,
+    }
 }
 
 /// Restores a `PackageSource` from `.rime-desktop-packages.yaml`'s `source_spec`.
@@ -483,6 +789,38 @@ pub fn source_from_spec(spec: &str) -> Result<PackageSource, String> {
             release_tag,
             asset_pattern,
             install_path,
+        });
+    }
+    if let Some(rest) = spec.strip_prefix("catalog:") {
+        let mut parts = rest.splitn(2, ':');
+        let recipe_id = parts.next().unwrap_or("").trim().to_string();
+        if recipe_id.is_empty() {
+            return Err(format!("无效的目录配方标识：{spec}"));
+        }
+        let args = match parts.next().map(str::trim) {
+            Some(a) if !a.is_empty() => parse_args_segment(a)?,
+            _ => Vec::new(),
+        };
+        return Ok(PackageSource::CatalogRecipe { recipe_id, args });
+    }
+    if let Some(rest) = spec.strip_prefix("local:") {
+        let (is_zip, path_str) = if let Some(p) = rest.strip_prefix("zip:") {
+            (true, p)
+        } else if let Some(p) = rest.strip_prefix("dir:") {
+            (false, p)
+        } else {
+            return Err(format!("无效的本地导入源标识：{spec}"));
+        };
+        if path_str.trim().is_empty() {
+            return Err(format!("本地导入路径不能为空：{spec}"));
+        }
+        return Ok(PackageSource::LocalImport {
+            path: PathBuf::from(path_str),
+            is_zip,
+            recipe_path: None,
+            args: Vec::new(),
+            ignore_recipe: false,
+            overwrite_user_data: false,
         });
     }
     Ok(parse_custom_spec(spec)?.source)
@@ -545,6 +883,74 @@ mod tests {
         };
         let spec = src.to_source_spec();
         assert_eq!(source_from_spec(&spec).unwrap(), src);
+    }
+
+    #[test]
+    fn parses_plum2_urls_space_args_catalog_and_local_specs() {
+        let tree = parse_custom_spec("https://github.com/rimeinn/rime-moran/tree/simp").unwrap();
+        assert_eq!(
+            tree.source,
+            PackageSource::GitHubRecipe {
+                repo: "rimeinn/rime-moran".into(),
+                branch: Some("simp".into()),
+                recipe_path: None,
+                args: vec![],
+            }
+        );
+
+        let cli =
+            parse_custom_spec("rime install rimeinn/rime-moran@main:fixed variant=hans").unwrap();
+        assert_eq!(
+            cli.source,
+            PackageSource::GitHubRecipe {
+                repo: "rimeinn/rime-moran".into(),
+                branch: Some("main".into()),
+                recipe_path: Some("fixed".into()),
+                args: vec![("variant".into(), "hans".into())],
+            }
+        );
+
+        let oct_hans = parse_custom_spec("octagram-hans").unwrap();
+        assert_eq!(
+            oct_hans.source,
+            PackageSource::GitHubRecipe {
+                repo: "lotem/rime-octagram-data".into(),
+                branch: Some("hans".into()),
+                recipe_path: None,
+                args: vec![],
+            }
+        );
+
+        let oct_meta = parse_custom_spec(":octagram schema=moran variant=hans").unwrap();
+        assert_eq!(
+            oct_meta.source,
+            PackageSource::CatalogRecipe {
+                recipe_id: "octagram".into(),
+                args: vec![
+                    ("schema".into(), "moran".into()),
+                    ("variant".into(), "hans".into()),
+                ],
+            }
+        );
+        assert_eq!(
+            source_from_spec(&oct_meta.source.to_source_spec()).unwrap(),
+            oct_meta.source
+        );
+
+        let local = PackageSource::LocalImport {
+            path: PathBuf::from("/tmp/my-rime.zip"),
+            is_zip: true,
+            recipe_path: None,
+            args: vec![],
+            ignore_recipe: false,
+            overwrite_user_data: false,
+        };
+        let local_roundtrip = source_from_spec(&local.to_source_spec()).unwrap();
+        assert!(matches!(
+            local_roundtrip,
+            PackageSource::LocalImport { is_zip: true, path, .. }
+            if path.as_os_str() == "/tmp/my-rime.zip"
+        ));
     }
 
     #[test]

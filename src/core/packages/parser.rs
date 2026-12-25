@@ -1,4 +1,5 @@
 use crate::core::packages::manifest::normalize_rel_path;
+use crate::core::packages::plum2::plum_glob_matches;
 use crate::core::patch::RecipePatchOp;
 use serde_yaml_ng::{Mapping, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -90,6 +91,8 @@ pub fn find_recipe_file(staging_root: &Path, recipe_path: Option<&str>) -> Optio
             clean.clone(),
             format!("{clean}.recipe.yaml"),
             format!("{clean}.yaml"),
+            format!("recipes/{clean}.recipe.yaml"),
+            format!("recipes/{clean}.yaml"),
             format!("others/recipes/{clean}.recipe.yaml"),
             format!("others/recipes/{clean}.yaml"),
         ];
@@ -284,6 +287,46 @@ fn collect_mapping_patch_ops(map: &Mapping, ops: &mut Vec<RecipePatchOp>) {
     }
 }
 
+fn collect_dir_files_recursive(
+    canonical_root: &Path,
+    dir: &Path,
+    out: &mut Vec<(PathBuf, String)>,
+) -> Result<(), String> {
+    let entries = fs::read_dir(dir).map_err(|e| format!("读取目录 {} 失败：{e}", dir.display()))?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let fname = entry.file_name();
+        let fname_str = fname.to_string_lossy();
+        if meta.is_dir() {
+            if fname_str == ".git" {
+                continue;
+            }
+            collect_dir_files_recursive(canonical_root, &path, out)?;
+            continue;
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        let Ok(canonical_entry) = path.canonicalize() else {
+            continue;
+        };
+        let Ok(rel) = canonical_entry.strip_prefix(canonical_root) else {
+            continue;
+        };
+        let Ok(rel_str) = normalize_rel_path(&rel.to_string_lossy()) else {
+            continue;
+        };
+        out.push((canonical_entry, rel_str));
+    }
+    Ok(())
+}
+
 /// Expands `install_files` glob patterns relative to `staging_root`, returning
 /// deduplicated `(source_file_path, normalized_relative_dest_path)` pairs.
 pub fn resolve_install_files(
@@ -294,45 +337,50 @@ pub fn resolve_install_files(
         .canonicalize()
         .map_err(|e| format!("无法访问临时目录 {}：{e}", staging_root.display()))?;
 
+    let mut all_files = Vec::new();
+    collect_dir_files_recursive(&canonical_root, &canonical_root, &mut all_files)?;
+
     let mut out: BTreeMap<String, PathBuf> = BTreeMap::new();
 
     for pat in patterns {
-        let pattern_path = staging_root.join(&pat.src_pattern);
-        let pattern_str = pattern_path.to_string_lossy();
-        let entries = glob::glob(&pattern_str)
-            .map_err(|e| format!("无效的文件匹配规则 `{}`：{e}", pat.src_pattern))?;
-
-        for entry in entries.flatten() {
-            let Ok(meta) = fs::symlink_metadata(&entry) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() || !meta.is_file() {
+        let has_wildcard = pat.src_pattern.contains('*')
+            || pat.src_pattern.contains('?')
+            || pat.src_pattern.contains('[');
+        for (src_path, rel_str) in &all_files {
+            if is_ignored_recipe_control_file(rel_str) {
                 continue;
             }
-            let Ok(canonical_entry) = entry.canonicalize() else {
-                continue;
+            let matched = if has_wildcard {
+                plum_glob_matches(&pat.src_pattern, rel_str)
+            } else {
+                rel_str == &pat.src_pattern
+                    || rel_str
+                        .strip_prefix(&pat.src_pattern)
+                        .is_some_and(|rest| rest.starts_with('/'))
             };
-            let Ok(rel) = canonical_entry.strip_prefix(&canonical_root) else {
-                continue;
-            };
-            let rel_str = normalize_rel_path(&rel.to_string_lossy())?;
-            if is_ignored_repo_metadata(&rel_str) {
+            if !matched {
                 continue;
             }
             let dest_rel = if let Some(override_dest) = &pat.dest_override {
-                if pat.src_pattern.contains('*') {
-                    let fname = entry
+                if has_wildcard {
+                    let fname = Path::new(rel_str)
                         .file_name()
                         .and_then(|s| s.to_str())
-                        .unwrap_or(&rel_str);
+                        .unwrap_or(rel_str);
                     normalize_rel_path(&format!("{override_dest}/{fname}"))?
-                } else {
+                } else if rel_str == &pat.src_pattern {
                     override_dest.clone()
+                } else {
+                    let sub = rel_str
+                        .strip_prefix(&pat.src_pattern)
+                        .unwrap_or("")
+                        .trim_start_matches('/');
+                    normalize_rel_path(&format!("{override_dest}/{sub}"))?
                 }
             } else {
-                rel_str
+                rel_str.clone()
             };
-            out.insert(dest_rel, canonical_entry);
+            out.insert(dest_rel, src_path.clone());
         }
     }
 
@@ -347,6 +395,23 @@ pub fn fallback_scan_rime_files(staging_root: &Path) -> Result<Vec<(PathBuf, Str
     let mut out: BTreeMap<String, PathBuf> = BTreeMap::new();
     collect_fallback_dir(&canonical_root, &canonical_root, 0, &mut out)?;
     Ok(out.into_iter().map(|(dest, src)| (src, dest)).collect())
+}
+
+fn is_allowed_fallback_subdir_file(fname_lower: &str) -> bool {
+    if fname_lower == "makefile"
+        || fname_lower == "cmakelists.txt"
+        || fname_lower.starts_with("readme")
+        || fname_lower.starts_with("license")
+    {
+        return false;
+    }
+    fname_lower.ends_with(".yaml")
+        || fname_lower.ends_with(".txt")
+        || fname_lower.ends_with(".gram")
+        || fname_lower.ends_with(".lua")
+        || fname_lower.ends_with(".json")
+        || fname_lower.ends_with(".ocd")
+        || fname_lower.ends_with(".ocd2")
 }
 
 fn collect_fallback_dir(
@@ -389,15 +454,34 @@ fn collect_fallback_dir(
         if is_ignored_repo_metadata(&rel_str) {
             continue;
         }
-        let include = depth > 0
-            || fname.ends_with(".yaml")
-            || fname.ends_with(".txt")
-            || fname.ends_with(".gram");
+        let fname_lower = fname.to_lowercase();
+        let include = if depth > 0 {
+            is_allowed_fallback_subdir_file(&fname_lower)
+        } else {
+            fname_lower.ends_with(".yaml")
+                || (fname_lower.ends_with(".txt") && fname_lower != "cmakelists.txt")
+                || fname_lower.ends_with(".gram")
+        };
         if include {
             out.insert(rel_str, path);
         }
     }
     Ok(())
+}
+
+fn is_ignored_recipe_control_file(rel_path: &str) -> bool {
+    let lower = rel_path.to_lowercase();
+    let fname = Path::new(&lower)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&lower);
+    lower == ".git"
+        || lower.starts_with(".git/")
+        || fname == "recipe.yaml"
+        || fname.ends_with(".recipe.yaml")
+        || fname == "recipe.toml"
+        || fname.ends_with(".recipe.toml")
+        || fname == "catalog.toml"
 }
 
 fn is_ignored_repo_metadata(rel_path: &str) -> bool {
@@ -406,12 +490,10 @@ fn is_ignored_repo_metadata(rel_path: &str) -> bool {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or(&lower);
-    lower.starts_with(".git")
+    is_ignored_recipe_control_file(rel_path)
         || lower.starts_with(".github/")
         || lower.starts_with("docs/")
         || lower.starts_with("others/")
-        || fname == "recipe.yaml"
-        || fname.ends_with(".recipe.yaml")
         || fname.starts_with("readme")
         || fname.starts_with("license")
 }
@@ -523,6 +605,44 @@ patch_files:
             fb_dests,
             vec!["cn_dicts/base.dict.yaml", "rime_ice.schema.yaml"]
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn finds_recipes_dir_and_filters_dev_files_in_fallback() {
+        let tmp = std::env::temp_dir().join("rime_desktop_parser_plum_fix_test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("recipes")).unwrap();
+        fs::create_dir_all(tmp.join("dicts")).unwrap();
+        fs::create_dir_all(tmp.join("others/assets")).unwrap();
+        fs::write(
+            tmp.join("recipes/full.yaml"),
+            "recipe:\n  Rx: recipes/full\n",
+        )
+        .unwrap();
+        fs::write(tmp.join("dicts/Makefile"), "all:\n").unwrap();
+        fs::write(tmp.join("dicts/sync.py"), "print(1)\n").unwrap();
+        fs::write(tmp.join("dicts/recipe.toml"), "[recipe]\n").unwrap();
+        fs::write(tmp.join("dicts/good.dict.yaml"), "name: good\n").unwrap();
+        fs::write(tmp.join("others/assets/keep.txt"), "ok").unwrap();
+
+        assert!(find_recipe_file(&tmp, Some("full")).is_some());
+
+        let fallback = fallback_scan_rime_files(&tmp).unwrap();
+        let fb_dests: Vec<&str> = fallback.iter().map(|(_, d)| d.as_str()).collect();
+        assert_eq!(fb_dests, vec!["dicts/good.dict.yaml"]);
+
+        let explicit = resolve_install_files(
+            &tmp,
+            &[InstallPattern {
+                src_pattern: "others/assets/*".into(),
+                dest_override: None,
+            }],
+        )
+        .unwrap();
+        assert_eq!(explicit.len(), 1);
+        assert_eq!(explicit[0].1, "others/assets/keep.txt");
 
         let _ = fs::remove_dir_all(&tmp);
     }

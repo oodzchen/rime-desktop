@@ -4,11 +4,12 @@ use crate::core::config::{
     KEY_BINDER_ACTION_KIND_SPECS, KEY_BINDER_WHEN_SPECS, MIRROR_PRESET_SPECS, SchemaSwitchesState,
     target_label_zh, targets_for_action_kind,
 };
+use crate::core::packages::catalog::InspectParamOption;
 use crate::core::packages::manifest::InstalledPackage;
-use crate::core::packages::registry::{DetectedPackageScope, source_from_spec};
+use crate::core::packages::registry::{DetectedPackageScope, PackageSource, source_from_spec};
 use crate::{
     AdvancedState, GeneralState, KeyBindingRow, KeysState, MainWindow, PackageItemRow,
-    PackagesState, SetupState,
+    PackagesState, RecipeParamRow, SetupState,
 };
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::collections::{HashMap, HashSet};
@@ -319,16 +320,19 @@ pub fn sync_packages_ui(ui: &MainWindow, st: &AppState) {
         } else {
             format!("已安装 {} ({} 文件)", pkg.version, pkg.files.len())
         };
-        let (repo_label, repo_url) = match source_from_spec(&pkg.source_spec) {
-            Ok(src) => (src.repo().to_string(), src.repo_url()),
-            Err(_) => (pkg.id.clone(), String::new()),
+        let (repo_label, repo_url, category) = match source_from_spec(&pkg.source_spec) {
+            Ok(PackageSource::LocalImport { path, .. }) => {
+                (path.display().to_string(), String::new(), "本地导入")
+            }
+            Ok(src) => (src.repo().to_string(), src.repo_url(), "自定义配方"),
+            Err(_) => (pkg.id.clone(), String::new(), "自定义配方"),
         };
         rows.push(PackageItemRow {
             id: pkg.id.clone().into(),
             name: pkg.name.clone().into(),
             repo: repo_label.into(),
             repo_url: repo_url.into(),
-            category: "自定义配方".into(),
+            category: category.into(),
             description: format!("来源标识：{}", pkg.source_spec).into(),
             installed: true,
             can_uninstall: true,
@@ -359,6 +363,109 @@ pub fn sync_bindings(ui: &MainWindow, st: &AppState) {
         .collect();
     ui.global::<KeysState>()
         .set_key_bindings(ModelRc::new(VecModel::from(binding_rows)));
+}
+
+fn params_to_model(params: &[InspectParamOption]) -> ModelRc<RecipeParamRow> {
+    let rows: Vec<RecipeParamRow> = params
+        .iter()
+        .map(|p| {
+            let options: Vec<SharedString> = p.options.iter().map(|s| s.clone().into()).collect();
+            let selected_index = p
+                .options
+                .iter()
+                .position(|opt| opt == &p.value)
+                .unwrap_or(0) as i32;
+            RecipeParamRow {
+                name: p.name.clone().into(),
+                description: p.description.clone().into(),
+                required: p.required,
+                value: p.value.clone().into(),
+                options: ModelRc::new(VecModel::from(options)),
+                selected_index,
+            }
+        })
+        .collect();
+    ModelRc::new(VecModel::from(rows))
+}
+
+pub fn sync_custom_inspection_ui(ui: &MainWindow, st: &AppState) {
+    let pkg_ui = ui.global::<PackagesState>();
+    let Some(insp) = &st.custom_inspection else {
+        pkg_ui.set_custom_recipe_has_inspection(false);
+        pkg_ui.set_custom_recipe_summary(SharedString::default());
+        pkg_ui.set_custom_recipe_sub_options(ModelRc::default());
+        pkg_ui.set_custom_recipe_sub_index(0);
+        pkg_ui.set_custom_recipe_sub_desc(SharedString::default());
+        pkg_ui.set_custom_recipe_params(ModelRc::default());
+        pkg_ui.set_custom_recipe_deps_hint(SharedString::default());
+        return;
+    };
+
+    pkg_ui.set_custom_recipe_has_inspection(true);
+    pkg_ui.set_custom_recipe_summary(insp.summary.clone().into());
+    let sub_labels: Vec<SharedString> = insp
+        .sub_recipes
+        .iter()
+        .map(|r| r.label.clone().into())
+        .collect();
+    pkg_ui.set_custom_recipe_sub_options(ModelRc::new(VecModel::from(sub_labels)));
+    pkg_ui.set_custom_recipe_sub_index(insp.selected_recipe_index as i32);
+
+    if let Some(sub) = insp.sub_recipes.get(insp.selected_recipe_index) {
+        pkg_ui.set_custom_recipe_sub_desc(sub.description.clone().into());
+        pkg_ui.set_custom_recipe_params(params_to_model(&sub.params));
+        let deps_hint = if sub.dependencies.is_empty() {
+            String::new()
+        } else {
+            format!("自动依赖：{}", sub.dependencies.join("、"))
+        };
+        pkg_ui.set_custom_recipe_deps_hint(deps_hint.into());
+    } else {
+        pkg_ui.set_custom_recipe_sub_desc(SharedString::default());
+        pkg_ui.set_custom_recipe_params(ModelRc::default());
+        pkg_ui.set_custom_recipe_deps_hint(SharedString::default());
+    }
+}
+
+pub fn sync_local_import_ui(ui: &MainWindow, st: &AppState) {
+    let pkg_ui = ui.global::<PackagesState>();
+    pkg_ui.set_local_import_ignore_recipe(st.local_import_ignore_recipe);
+    pkg_ui.set_local_import_overwrite_user_data(st.local_import_overwrite_user_data);
+
+    let Some(preview) = &st.local_import_preview else {
+        pkg_ui.set_local_import_ready(false);
+        pkg_ui.set_local_import_kind_label(SharedString::default());
+        pkg_ui.set_local_import_summary(SharedString::default());
+        pkg_ui.set_local_import_has_recipe(false);
+        pkg_ui.set_local_import_sub_options(ModelRc::default());
+        pkg_ui.set_local_import_sub_index(0);
+        pkg_ui.set_local_import_sub_desc(SharedString::default());
+        pkg_ui.set_local_import_params(ModelRc::default());
+        return;
+    };
+
+    pkg_ui.set_local_import_ready(true);
+    pkg_ui.set_local_import_path(preview.source_path.to_string_lossy().to_string().into());
+    pkg_ui.set_local_import_is_zip(preview.is_zip);
+    pkg_ui.set_local_import_kind_label(preview.kind.label_zh().into());
+    pkg_ui.set_local_import_summary(preview.summary.clone().into());
+    pkg_ui.set_local_import_has_recipe(preview.has_recipe());
+
+    let sub_labels: Vec<SharedString> = preview
+        .sub_recipes
+        .iter()
+        .map(|r| r.label.clone().into())
+        .collect();
+    pkg_ui.set_local_import_sub_options(ModelRc::new(VecModel::from(sub_labels)));
+    pkg_ui.set_local_import_sub_index(preview.selected_recipe_index as i32);
+
+    if let Some(sub) = preview.sub_recipes.get(preview.selected_recipe_index) {
+        pkg_ui.set_local_import_sub_desc(sub.description.clone().into());
+        pkg_ui.set_local_import_params(params_to_model(&sub.params));
+    } else {
+        pkg_ui.set_local_import_sub_desc(SharedString::default());
+        pkg_ui.set_local_import_params(ModelRc::default());
+    }
 }
 
 pub fn format_bytes_short(bytes: u64) -> String {

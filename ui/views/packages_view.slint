@@ -1,4 +1,4 @@
-import { Button, ComboBox, LineEdit, ListView, Palette, VerticalBox } from "std-widgets.slint";
+import { Button, CheckBox, ComboBox, LineEdit, ListView, Palette, ScrollView, VerticalBox } from "std-widgets.slint";
 import { LinkText, ModalDialog } from "../components/common.slint";
 import { PackagesState, Theme } from "../types.slint";
 
@@ -28,6 +28,13 @@ export component PackagesView inherits VerticalBox {
 
         Rectangle {
             horizontal-stretch: 1;
+        }
+
+        Button {
+            height: Theme.control-height;
+            text: "本地导入";
+            enabled: !PackagesState.pkg-busy;
+            clicked => { PackagesState.open-local-import-dialog(); }
         }
 
         Button {
@@ -336,28 +343,140 @@ export component NetworkDialog inherits ModalDialog {
 }
 
 export component CustomRecipeDialog inherits ModalDialog {
+    dialog-width: 580px;
     close => { PackagesState.show-custom-recipe-dialog = false; }
 
     Text {
-        text: "安装自定义配方（plum 兼容）";
+        text: "安装自定义配方（plum v1 / 2.0 兼容）";
         font-size: 16px;
         font-weight: 700;
     }
 
     Text {
-        text: "支持格式：owner/repo、owner/repo@分支、owner/repo:配方路径:参数=值、GitHub 仓库链接，或官方配方简称（如 luna-pinyin、double-pinyin、wubi）。";
+        text: "支持 owner/repo、GitHub 分支链接（/tree/分支）、owner/repo@分支:子配方 参数=值、官方名录简称（如 :preset、octagram、luna-pinyin），或直接粘贴 `rime install ...` 命令。";
         font-size: 12px;
         opacity: 0.75;
         wrap: word-wrap;
     }
 
-    LineEdit {
+    HorizontalLayout {
         height: Theme.control-height;
-        placeholder-text: "例如 iDvel/rime-ice:others/recipes/config:schema=double_pinyin_flypy";
-        text <=> PackagesState.custom-recipe-input;
-        accepted => {
-            if (!PackagesState.pkg-busy) {
-                PackagesState.install-custom-recipe();
+        spacing: 8px;
+
+        LineEdit {
+            horizontal-stretch: 1;
+            height: Theme.control-height;
+            placeholder-text: "例如 https://github.com/rimeinn/rime-moran 或 :octagram";
+            text <=> PackagesState.custom-recipe-input;
+            edited(_) => {
+                PackagesState.custom-recipe-input-edited();
+            }
+            accepted => {
+                if (!PackagesState.pkg-busy && !PackagesState.custom-recipe-inspecting) {
+                    PackagesState.install-custom-recipe();
+                }
+            }
+        }
+
+        Button {
+            height: Theme.control-height;
+            text: PackagesState.custom-recipe-inspecting ? "解析中..." : "解析配方";
+            enabled: !PackagesState.pkg-busy && !PackagesState.custom-recipe-inspecting;
+            clicked => { PackagesState.inspect-custom-recipe(); }
+        }
+    }
+
+    if PackagesState.custom-recipe-has-inspection : Rectangle {
+        border-radius: 6px;
+        border-width: 1px;
+        border-color: Theme.subtle-border;
+        background: Palette.alternate-background;
+
+        VerticalBox {
+            padding: 10px;
+            spacing: 8px;
+
+            Text {
+                text: PackagesState.custom-recipe-summary;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+
+            if PackagesState.custom-recipe-sub-options.length > 0 : HorizontalLayout {
+                height: Theme.control-height;
+                spacing: 8px;
+
+                Text {
+                    width: 68px;
+                    text: "子配方：";
+                    font-size: 12px;
+                    vertical-alignment: center;
+                }
+
+                ComboBox {
+                    horizontal-stretch: 1;
+                    height: Theme.control-height;
+                    model: PackagesState.custom-recipe-sub-options;
+                    current-index: PackagesState.custom-recipe-sub-index;
+                    selected(_) => {
+                        PackagesState.custom-recipe-sub-selected(self.current-index);
+                    }
+                }
+            }
+
+            if PackagesState.custom-recipe-sub-desc != "" : Text {
+                text: PackagesState.custom-recipe-sub-desc;
+                font-size: 11px;
+                opacity: 0.72;
+                wrap: word-wrap;
+            }
+
+            if PackagesState.custom-recipe-params.length > 0 : ScrollView {
+                max-height: 150px;
+
+                VerticalLayout {
+                    spacing: 6px;
+
+                    for param[idx] in PackagesState.custom-recipe-params : HorizontalLayout {
+                        height: Theme.control-height;
+                        spacing: 8px;
+
+                        Text {
+                            width: 110px;
+                            text: param.required ? (param.name + " *：") : (param.name + "：");
+                            font-size: 12px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+
+                        if param.options.length > 0 : ComboBox {
+                            horizontal-stretch: 1;
+                            height: Theme.control-height;
+                            model: param.options;
+                            current-index: param.selected_index;
+                            selected(val) => {
+                                PackagesState.custom-recipe-param-changed(idx, val);
+                            }
+                        }
+
+                        if param.options.length == 0 : LineEdit {
+                            horizontal-stretch: 1;
+                            height: Theme.control-height;
+                            placeholder-text: param.description != "" ? param.description : "请输入参数值";
+                            text: param.value;
+                            edited(val) => {
+                                PackagesState.custom-recipe-param-changed(idx, val);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if PackagesState.custom-recipe-deps-hint != "" : Text {
+                text: PackagesState.custom-recipe-deps-hint;
+                font-size: 11px;
+                opacity: 0.7;
+                wrap: word-wrap;
             }
         }
     }
@@ -382,10 +501,217 @@ export component CustomRecipeDialog inherits ModalDialog {
 
         Button {
             height: Theme.control-height;
-            text: "开始安装";
+            text: PackagesState.custom-recipe-has-inspection ? "确认安装" : "开始安装";
             primary: true;
-            enabled: !PackagesState.pkg-busy;
+            enabled: !PackagesState.pkg-busy && !PackagesState.custom-recipe-inspecting;
             clicked => { PackagesState.install-custom-recipe(); }
+        }
+    }
+}
+
+export component LocalImportDialog inherits ModalDialog {
+    dialog-width: 580px;
+    close => { PackagesState.show-local-import-dialog = false; }
+
+    Text {
+        text: "导入本地配置（文件夹 / ZIP）";
+        font-size: 16px;
+        font-weight: 700;
+    }
+
+    Text {
+        text: "支持直接导入普通 Rime 配置目录、备份 ZIP 压缩包，或包含 recipe.toml / catalog.toml / recipe.yaml 的本地配方包。";
+        font-size: 12px;
+        opacity: 0.75;
+        wrap: word-wrap;
+    }
+
+    HorizontalLayout {
+        height: Theme.control-height;
+        spacing: 8px;
+
+        Button {
+            height: Theme.control-height;
+            text: "选择文件夹...";
+            enabled: !PackagesState.local-import-inspecting && !PackagesState.pkg-busy;
+            clicked => { PackagesState.pick-local-import-folder(); }
+        }
+
+        Button {
+            height: Theme.control-height;
+            text: "选择 ZIP 压缩包...";
+            enabled: !PackagesState.local-import-inspecting && !PackagesState.pkg-busy;
+            clicked => { PackagesState.pick-local-import-zip(); }
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+        }
+    }
+
+    if PackagesState.local-import-path != "" : Text {
+        text: "已选择：" + PackagesState.local-import-path;
+        font-size: 12px;
+        opacity: 0.85;
+        wrap: word-wrap;
+    }
+
+    if PackagesState.local-import-inspecting : Text {
+        text: "正在扫描并解析本地配置...";
+        font-size: 12px;
+        opacity: 0.75;
+    }
+
+    if PackagesState.local-import-ready : Rectangle {
+        border-radius: 6px;
+        border-width: 1px;
+        border-color: Theme.subtle-border;
+        background: Palette.alternate-background;
+
+        VerticalBox {
+            padding: 10px;
+            spacing: 8px;
+
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+
+                Rectangle {
+                    height: 20px;
+                    width: kind-label.preferred-width + 12px;
+                    border-radius: 4px;
+                    border-width: 1px;
+                    border-color: Theme.subtle-border;
+                    background: Palette.background;
+
+                    kind-label := Text {
+                        text: PackagesState.local-import-kind-label;
+                        font-size: 11px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            Text {
+                text: PackagesState.local-import-summary;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+
+            if PackagesState.local-import-has-recipe : CheckBox {
+                text: "忽略配方，按普通 Rime 配置目录直接扫描导入";
+                checked: PackagesState.local-import-ignore-recipe;
+                toggled => {
+                    PackagesState.local-import-ignore-recipe-toggled(self.checked);
+                }
+            }
+
+            if PackagesState.local-import-has-recipe && !PackagesState.local-import-ignore-recipe && PackagesState.local-import-sub-options.length > 0 : HorizontalLayout {
+                height: Theme.control-height;
+                spacing: 8px;
+
+                Text {
+                    width: 68px;
+                    text: "子配方：";
+                    font-size: 12px;
+                    vertical-alignment: center;
+                }
+
+                ComboBox {
+                    horizontal-stretch: 1;
+                    height: Theme.control-height;
+                    model: PackagesState.local-import-sub-options;
+                    current-index: PackagesState.local-import-sub-index;
+                    selected(_) => {
+                        PackagesState.local-import-sub-selected(self.current-index);
+                    }
+                }
+            }
+
+            if PackagesState.local-import-has-recipe && !PackagesState.local-import-ignore-recipe && PackagesState.local-import-sub-desc != "" : Text {
+                text: PackagesState.local-import-sub-desc;
+                font-size: 11px;
+                opacity: 0.72;
+                wrap: word-wrap;
+            }
+
+            if PackagesState.local-import-has-recipe && !PackagesState.local-import-ignore-recipe && PackagesState.local-import-params.length > 0 : ScrollView {
+                max-height: 120px;
+
+                VerticalLayout {
+                    spacing: 6px;
+
+                    for param[idx] in PackagesState.local-import-params : HorizontalLayout {
+                        height: Theme.control-height;
+                        spacing: 8px;
+
+                        Text {
+                            width: 110px;
+                            text: param.required ? (param.name + " *：") : (param.name + "：");
+                            font-size: 12px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+
+                        if param.options.length > 0 : ComboBox {
+                            horizontal-stretch: 1;
+                            height: Theme.control-height;
+                            model: param.options;
+                            current-index: param.selected_index;
+                            selected(val) => {
+                                PackagesState.local-import-param-changed(idx, val);
+                            }
+                        }
+
+                        if param.options.length == 0 : LineEdit {
+                            horizontal-stretch: 1;
+                            height: Theme.control-height;
+                            placeholder-text: param.description != "" ? param.description : "请输入参数值";
+                            text: param.value;
+                            edited(val) => {
+                                PackagesState.local-import-param-changed(idx, val);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    CheckBox {
+        text: "允许覆盖已有 .custom.yaml 与个人短语文件（覆盖前自动备份）";
+        checked: PackagesState.local-import-overwrite-user-data;
+        toggled => {
+            PackagesState.local-import-overwrite-toggled(self.checked);
+        }
+    }
+
+    if PackagesState.local-import-error != "" : Text {
+        text: PackagesState.local-import-error;
+        font-size: 12px;
+        color: Theme.error-color;
+        wrap: word-wrap;
+    }
+
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: end;
+        padding-top: 4px;
+
+        Button {
+            height: Theme.control-height;
+            text: "取消";
+            clicked => { PackagesState.show-local-import-dialog = false; }
+        }
+
+        Button {
+            height: Theme.control-height;
+            text: "开始导入";
+            primary: true;
+            enabled: PackagesState.local-import-ready && !PackagesState.local-import-inspecting && !PackagesState.pkg-busy;
+            clicked => { PackagesState.start-local-import(); }
         }
     }
 }

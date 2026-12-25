@@ -286,24 +286,88 @@ impl CustomPatchDoc {
         &mut self.patch_map
     }
 
+    /// Appends a top-level `__patch:` entry `{ "patch/+": { "__include": include_ref } }`
+    /// idempotently, migrating any legacy `patch/__include` string entry losslessly first.
+    pub fn append_top_level_include_patch(&mut self, include_ref: &str) {
+        let legacy = self
+            .patch_map
+            .remove("__include")
+            .and_then(|v| match v {
+                Value::String(s) => Some(s),
+                _ => None,
+            })
+            .filter(|s| !s.trim().is_empty());
+
+        let patch_key = Value::String("__patch".into());
+        let mut seq = match self.root_map.remove(&patch_key) {
+            Some(Value::Sequence(s)) => s,
+            Some(single) => vec![single],
+            None => Vec::new(),
+        };
+
+        if let Some(leg) = legacy {
+            push_unique_include_patch(&mut seq, &leg);
+        }
+        push_unique_include_patch(&mut seq, include_ref);
+
+        self.root_map.insert(patch_key, Value::Sequence(seq));
+    }
+
     pub fn render_managed(mut self) -> String {
-        self.root_map.insert(
-            Value::String("patch".into()),
-            Value::Mapping(self.patch_map),
-        );
+        if !self.patch_map.is_empty() || !self.root_map.contains_key("__patch") {
+            self.root_map.insert(
+                Value::String("patch".into()),
+                Value::Mapping(self.patch_map),
+            );
+        }
         let body = serde_yaml_ng::to_string(&Value::Mapping(self.root_map))
             .unwrap_or_else(|_| "patch: {}\n".to_string());
         format!("{MANAGED_HEADER}{body}")
     }
 
     pub fn render_managed_checked(mut self, filename: &str) -> Result<String, String> {
-        self.root_map.insert(
-            Value::String("patch".into()),
-            Value::Mapping(self.patch_map),
-        );
+        if !self.patch_map.is_empty() || !self.root_map.contains_key("__patch") {
+            self.root_map.insert(
+                Value::String("patch".into()),
+                Value::Mapping(self.patch_map),
+            );
+        }
         let body = serde_yaml_ng::to_string(&Value::Mapping(self.root_map))
             .map_err(|err| format!("序列化 {filename} 失败：{err}"))?;
         Ok(format!("{MANAGED_HEADER}{body}"))
+    }
+}
+
+fn push_unique_include_patch(seq: &mut Vec<Value>, include_ref: &str) {
+    let mut inner = Mapping::new();
+    inner.insert(
+        Value::String("__include".into()),
+        Value::String(include_ref.to_string()),
+    );
+    let mut entry = Mapping::new();
+    entry.insert(Value::String("patch/+".into()), Value::Mapping(inner));
+    let entry_val = Value::Mapping(entry);
+
+    let already_present = seq.iter().any(|existing| {
+        if existing == &entry_val {
+            return true;
+        }
+        if let Value::String(s) = existing
+            && s == include_ref
+        {
+            return true;
+        }
+        if let Value::Mapping(m) = existing
+            && let Some(Value::Mapping(sub)) = m.get("patch/+")
+            && sub.get("__include").and_then(Value::as_str) == Some(include_ref)
+        {
+            return true;
+        }
+        false
+    });
+
+    if !already_present {
+        seq.push(entry_val);
     }
 }
 

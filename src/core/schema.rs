@@ -63,6 +63,7 @@ pub fn is_auxiliary_schema(schema_id: &str) -> bool {
         || lower.contains("phrase")
         || lower.contains("reverse")
         || lower.ends_with("_english")
+        || lower.ends_with("_charset")
 }
 
 /// Returns `true` if `<schema_id>.schema.yaml` exists in `user_dir` or any `shared_dirs`.

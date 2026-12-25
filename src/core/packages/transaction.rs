@@ -117,11 +117,28 @@ fn cleanup_empty_parents(user_dir: &Path, start_dir: Option<&Path>) {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InstallOptions {
+    /// When `true`, allow overwriting user-data files such as `*.custom.yaml` and
+    /// `custom_phrase*.txt` (always backing them up first). `user.yaml` and
+    /// `installation.yaml` remain protected regardless of this flag.
+    pub overwrite_user_data: bool,
+}
+
+fn is_protected_runtime_file(rel_path: &str) -> bool {
+    let fname = Path::new(rel_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(rel_path);
+    fname == "user.yaml" || fname == "installation.yaml"
+}
+
 /// Executes an atomic install/upgrade transaction against `user_dir`, enforcing:
 /// 1. User-modified files (and personal files like `custom_phrase.txt` / `*.custom.yaml`) are backed up & protected.
 /// 2. Orphan files removed in newer versions are cleaned only if unmodified on disk and unowned by other packages.
 /// 3. `patch_files` are merged non-destructively via `apply_recipe_patch_yaml`.
 /// 4. Any error triggers full rollback of modified/created files.
+#[cfg(test)]
 pub fn execute_install_transaction(
     user_dir: &Path,
     rollback_dir: &Path,
@@ -129,6 +146,26 @@ pub fn execute_install_transaction(
     patch_specs: &[PatchFileSpec],
     meta: &PackageMeta,
     manifest: &mut PackageManifest,
+) -> Result<InstallOutcome, String> {
+    execute_install_transaction_with_options(
+        user_dir,
+        rollback_dir,
+        staging_files,
+        patch_specs,
+        meta,
+        manifest,
+        InstallOptions::default(),
+    )
+}
+
+pub fn execute_install_transaction_with_options(
+    user_dir: &Path,
+    rollback_dir: &Path,
+    staging_files: &[(PathBuf, String)],
+    patch_specs: &[PatchFileSpec],
+    meta: &PackageMeta,
+    manifest: &mut PackageManifest,
+    options: InstallOptions,
 ) -> Result<InstallOutcome, String> {
     fs::create_dir_all(user_dir)
         .map_err(|e| format!("无法创建 Rime 配置目录 {}：{e}", user_dir.display()))?;
@@ -173,6 +210,8 @@ pub fn execute_install_transaction(
             new_paths.insert(rel_path.clone());
             let target = user_dir.join(&rel_path);
             let is_user_data = is_user_data_file(&rel_path);
+            let must_preserve = is_protected_runtime_file(&rel_path)
+                || (is_user_data && !options.overwrite_user_data);
 
             if target.exists() {
                 if !target.is_file() {
@@ -187,7 +226,7 @@ pub fn execute_install_transaction(
                 // Fast path when no previous manifest record exists and file lengths already differ:
                 // avoids unnecessary SHA-256 reads on large untouched/user files.
                 if old_rec.is_none() && lengths_differ {
-                    if is_user_data {
+                    if must_preserve {
                         copy_to_backup(&target, &user_backup_dir, &rel_path)?;
                         outcome.preserved_files.push(rel_path.clone());
                         new_records.push(InstalledFileRecord {
@@ -208,7 +247,7 @@ pub fn execute_install_transaction(
                         new_records.push(InstalledFileRecord {
                             path: rel_path,
                             sha256: new_sha,
-                            preserve_if_modified: false,
+                            preserve_if_modified: is_user_data,
                         });
                     }
                     continue;
@@ -233,7 +272,16 @@ pub fn execute_install_transaction(
                     .map(|r| !r.sha256.is_empty() && r.sha256 == disk_sha)
                     .unwrap_or(false);
 
-                if matches_old_manifest {
+                if is_protected_runtime_file(&rel_path) {
+                    copy_to_backup(&target, &user_backup_dir, &rel_path)?;
+                    outcome.preserved_files.push(rel_path.clone());
+                    let preserved_sha = old_rec.map(|r| r.sha256.clone()).unwrap_or_default();
+                    new_records.push(InstalledFileRecord {
+                        path: rel_path,
+                        sha256: preserved_sha,
+                        preserve_if_modified: true,
+                    });
+                } else if matches_old_manifest {
                     let rb = copy_to_backup(&target, rollback_dir, &rel_path)?;
                     actions.push(RollbackAction::RestoreFromBackup {
                         target: target.clone(),
@@ -247,7 +295,7 @@ pub fn execute_install_transaction(
                         sha256: new_sha,
                         preserve_if_modified: is_user_data,
                     });
-                } else if is_user_data {
+                } else if must_preserve {
                     copy_to_backup(&target, &user_backup_dir, &rel_path)?;
                     outcome.preserved_files.push(rel_path.clone());
                     let preserved_sha = old_rec.map(|r| r.sha256.clone()).unwrap_or_default();
@@ -270,7 +318,7 @@ pub fn execute_install_transaction(
                     new_records.push(InstalledFileRecord {
                         path: rel_path,
                         sha256: new_sha,
-                        preserve_if_modified: false,
+                        preserve_if_modified: is_user_data,
                     });
                 }
             } else {

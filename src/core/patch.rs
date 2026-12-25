@@ -241,6 +241,8 @@ pub enum RecipePatchOp {
     AppendListItem { path: String, item: Value },
     /// Appends multiple items to a list (corresponding to `patch/+: { key: [..] }` or `key/+: [..]`).
     AppendListItems { path: String, items: Vec<Value> },
+    /// Appends `{ "patch/+": { "__include": target } }` into top-level `__patch:` idempotently.
+    IncludePatch { target: String },
 }
 
 fn append_unique_items(seq: &mut Vec<Value>, items: &[Value]) {
@@ -277,11 +279,20 @@ fn apply_append_list_items(patch_map: &mut Mapping, raw_path: &str, items: &[Val
 /// `*.custom.yaml` file while preserving all unmanaged top-level and `patch:` keys.
 pub fn apply_recipe_patch_yaml(existing_raw: Option<&str>, ops: &[RecipePatchOp]) -> String {
     let mut doc = CustomPatchDoc::from_raw(existing_raw);
-    let patch_map = doc.patch_mut();
 
     for op in ops {
         match op {
+            RecipePatchOp::IncludePatch { target } => {
+                doc.append_top_level_include_patch(target);
+            }
             RecipePatchOp::SetKey { key, value } => {
+                if key == "__include"
+                    && let Some(target) = value.as_str()
+                {
+                    doc.append_top_level_include_patch(target);
+                    continue;
+                }
+                let patch_map = doc.patch_mut();
                 if key == "schema_list"
                     && let Some(new_seq) = value.as_sequence()
                 {
@@ -302,10 +313,10 @@ pub fn apply_recipe_patch_yaml(existing_raw: Option<&str>, ops: &[RecipePatchOp]
                 patch_map.insert(Value::String(key.clone()), value.clone());
             }
             RecipePatchOp::AppendListItem { path, item } => {
-                apply_append_list_items(patch_map, path, std::slice::from_ref(item));
+                apply_append_list_items(doc.patch_mut(), path, std::slice::from_ref(item));
             }
             RecipePatchOp::AppendListItems { path, items } => {
-                apply_append_list_items(patch_map, path, items);
+                apply_append_list_items(doc.patch_mut(), path, items);
             }
         }
     }
@@ -612,6 +623,57 @@ var:
         assert_eq!(
             parsed["patch"]["app_options/cmd.exe/ascii_mode"].as_bool(),
             Some(true)
+        );
+    }
+
+    #[test]
+    fn appends_top_level_include_patch_idempotently_and_migrates_legacy() {
+        let existing = r#"
+patch:
+  __include: emoji_suggestion:/patch
+  menu/page_size: 7
+"#;
+        let ops = vec![
+            RecipePatchOp::IncludePatch {
+                target: "grammar:/hans".into(),
+            },
+            RecipePatchOp::SetKey {
+                key: "__include".into(),
+                value: Value::String("grammar:/hans".into()),
+            },
+            RecipePatchOp::IncludePatch {
+                target: "emoji_suggestion:/patch".into(),
+            },
+        ];
+
+        let rendered = apply_recipe_patch_yaml(Some(existing), &ops);
+        let parsed: Value = serde_yaml_ng::from_str(&rendered).unwrap();
+        let top_patch = parsed["__patch"].as_sequence().unwrap();
+        assert_eq!(top_patch.len(), 2);
+        assert_eq!(
+            top_patch[0]["patch/+"]["__include"].as_str(),
+            Some("emoji_suggestion:/patch")
+        );
+        assert_eq!(
+            top_patch[1]["patch/+"]["__include"].as_str(),
+            Some("grammar:/hans")
+        );
+        let patch_map = parsed["patch"].as_mapping().unwrap();
+        assert!(!patch_map.contains_key("__include"));
+        assert_eq!(patch_map["menu/page_size"].as_i64(), Some(7));
+
+        // Pure include file should not emit an empty `patch: {}`.
+        let pure = apply_recipe_patch_yaml(
+            None,
+            &[RecipePatchOp::IncludePatch {
+                target: "grammar:/hant".into(),
+            }],
+        );
+        let pure_val: Value = serde_yaml_ng::from_str(&pure).unwrap();
+        assert!(pure_val.get("patch").is_none());
+        assert_eq!(
+            pure_val["__patch"][0]["patch/+"]["__include"].as_str(),
+            Some("grammar:/hant")
         );
     }
 }

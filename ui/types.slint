@@ -40,6 +40,15 @@ export struct PackageItemRow {
     has_update: bool,
 }
 
+export struct RecipeParamRow {
+    name: string,
+    description: string,
+    required: bool,
+    value: string,
+    options: [string],
+    selected_index: int,
+}
+
 export struct AdvancedFieldRow {
     yaml_key: string,
     label_zh: string,
@@ -186,6 +195,31 @@ export global PackagesState {
     in-out property <int> installed-package-count: 0;
     in-out property <string> custom-recipe-input: "";
     in-out property <string> custom-recipe-error: "";
+    in-out property <bool> custom-recipe-inspecting: false;
+    in-out property <bool> custom-recipe-has-inspection: false;
+    in-out property <string> custom-recipe-summary: "";
+    in-out property <[string]> custom-recipe-sub-options: [];
+    in-out property <int> custom-recipe-sub-index: 0;
+    in-out property <string> custom-recipe-sub-desc: "";
+    in-out property <[RecipeParamRow]> custom-recipe-params: [];
+    in-out property <string> custom-recipe-deps-hint: "";
+
+    in-out property <bool> show-local-import-dialog: false;
+    in-out property <string> local-import-path: "";
+    in-out property <bool> local-import-is-zip: false;
+    in-out property <bool> local-import-inspecting: false;
+    in-out property <bool> local-import-ready: false;
+    in-out property <string> local-import-kind-label: "";
+    in-out property <string> local-import-summary: "";
+    in-out property <bool> local-import-has-recipe: false;
+    in-out property <bool> local-import-ignore-recipe: false;
+    in-out property <[string]> local-import-sub-options: [];
+    in-out property <int> local-import-sub-index: 0;
+    in-out property <string> local-import-sub-desc: "";
+    in-out property <[RecipeParamRow]> local-import-params: [];
+    in-out property <bool> local-import-overwrite-user-data: false;
+    in-out property <string> local-import-error: "";
+
     in-out property <bool> show-network-dialog: false;
     in-out property <bool> show-custom-recipe-dialog: false;
     in-out property <[string]> mirror-preset-options: [];
@@ -198,7 +232,21 @@ export global PackagesState {
     in-out property <bool> pkg-status-is-error: false;
 
     callback package-filter-changed(int);
+    callback inspect-custom-recipe();
+    callback custom-recipe-input-edited();
+    callback custom-recipe-sub-selected(int);
+    callback custom-recipe-param-changed(int, string);
     callback install-custom-recipe();
+
+    callback open-local-import-dialog();
+    callback pick-local-import-folder();
+    callback pick-local-import-zip();
+    callback local-import-ignore-recipe-toggled(bool);
+    callback local-import-sub-selected(int);
+    callback local-import-param-changed(int, string);
+    callback local-import-overwrite-toggled(bool);
+    callback start-local-import();
+
     callback install-package(string);
     callback update-package(string);
     callback uninstall-package(string);
