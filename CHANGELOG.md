@@ -6,6 +6,18 @@
 
 ## [Unreleased]
 
+## [v0.7.0] - 2026-12-25
+
+### 新增
+- 原生兼容 Plum 2.0 配方协议（`recipe.toml`、`catalog.toml`、`[params]` 模板参数、传递依赖递归展开与 `[[steps]]` 有序步骤），内置官方 `rime/plum` 名录快照，并支持顶层 `__patch:` 列表幂等追加与旧版 `patch/__include` 无损迁移。
+- 新增自定义配方远端轻量解析与交互式子配方/参数选择弹窗，内置集成库支持交互选择子配方与变体；内置推荐目录新增 **魔然（自然码音形）**（`rimeinn/rime-moran`）。
+- 方案库新增「本地导入」功能，支持导入本地配置文件夹及 `.zip` 压缩包，自动识别 Plum 2.0 / Plum v1 配方或普通 Rime 配置包，默认保护已有 `.custom.yaml` 与个人短语文件（支持勾选备份后覆盖，始终保护 `user.yaml` 与 `installation.yaml`）。
+- macOS 发布包升级为 **Universal 通用架构**（同时支持 Apple Silicon 与 Intel），除 `.dmg` 镜像外同步提供免安装便携 `.zip` 包，并预留可选 Apple 签名与公证环境变量钩子。
+
+### 修复与优化
+- 优化纯远端元配方解析路径，跳过不必要的源码分支整包下载（例如魔然 `@main:standard` 跳过约 85 MB 的 `main.zip` 下载），并按 `(repo, ref)` 复用会话解压缓存与已满足 `provides` 的外部依赖。
+- 补齐 Plum v1 兼容细节：支持粘贴 GitHub `/tree/<branch>` 链接、空格参数及 `rime install ...` 命令前缀；支持 `recipes/` 目录查找、Git Tag 压缩包回退、递归目录通配并过滤回退扫描中的非 Rime 开发脚本文件；过滤 `*_charset` 辅助方案避免污染 `schema_list`。
+
 ## [v0.6.8] - 2026-12-13
 
 ### 修复
